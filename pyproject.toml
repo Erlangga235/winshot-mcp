@@ -1,0 +1,66 @@
+[project]
+name = "winshot-mcp"
+version = "0.1.0"
+description = "Windows 11 offscreen window and Windows Terminal screenshot MCP server and CLI"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "Erlangga235", email = "277284080+Erlangga235@users.noreply.github.com" },
+]
+requires-python = ">=3.10"
+keywords = ["mcp", "windows", "screenshot", "windows-terminal", "win32", "printwindow"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "mcp>=2.0.0",
+    "pillow>=10.0",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+winshot = "winshot.cli:main"
+wincap = "winshot.cli:main"
+winshot-mcp = "winshot.server:main"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/winshot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "integration: live Windows GUI / Windows Terminal smoke tests (requires active Windows desktop session)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
