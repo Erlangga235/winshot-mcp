@@ -1,4 +1,4 @@
-"""Command-line interface (`winshot` / `wincap`) for offscreen window & terminal capture."""
+"""Command-line interface (`winshot` / `wincap`) for terminal lab automation & offscreen capture."""
 
 from __future__ import annotations
 
@@ -16,7 +16,9 @@ from .terminal import SplitPaneConfig, run_in_terminal_and_capture
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="winshot",
-        description="Windows 11 offscreen window & Windows Terminal screenshot CLI.",
+        description=(
+            "Windows 11 isolated terminal lab automation and offscreen window screenshot CLI."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="subcommand", required=True)

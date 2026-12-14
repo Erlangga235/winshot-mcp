@@ -13,6 +13,7 @@ htmlcov/
 artifacts/
 screenshots/
 *.png
+!docs/assets/*.png
 *.jpg
 *.jpeg
 *.webp
