@@ -12,16 +12,6 @@ Let your AI coding agent **run interactive terminal labs, drive client-server de
 
 ---
 
-## Why `winshot-mcp` for Terminal Assignments & Labs?
-
-- **Hands-free offscreen execution:** Launches isolated Windows Terminal sessions (`wt.exe -w winshot_<id>`), sends keystrokes directly via UTF-16LE `WM_CHAR` / `WM_KEYDOWN`, and captures via `PrintWindow` even when other apps cover the window.
-- **Built for interactive & multi-pane labs:** Start a blocking server (`python server.py`) in the left pane, interact with a client in the right pane, answer CLI prompts, or send `ctrl+c` / `ctrl+d` / arrow keys step-by-step.
-- **Windows + Ubuntu WSL in one window:** Run Windows PowerShell alongside Ubuntu WSL in horizontal or vertical split panes and capture both environments in a single frame.
-- **Report-ready output:** Automatically trims Windows 11 invisible DWM resize-shadow margins and respects per-monitor DPI scaling.
-- **Zero collateral damage:** Session tools (`terminal_open`, `terminal_send`, `terminal_capture`, `terminal_close`) operate **only** on terminals spawned by `winshot` and auto-clean up on idle TTL or server exit—your personal terminal tabs are never touched.
-
----
-
 ## Visual Showcase
 
 ### 1. Live Client-Server Split-Pane Demo (`terminal_open` → `terminal_send` → `terminal_capture`)
