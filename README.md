@@ -4,8 +4,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?style=flat&logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat&logo=python&logoColor=white)](#requirements)
-[![MCP Server](https://img.shields.io/badge/MCP-7%20Tools-6E56CF?style=flat)](#mcp-tools)
-[![Windows Terminal](https://img.shields.io/badge/Windows%20Terminal-Split--Pane%20%2B%20WSL-4D4D4D?style=flat&logo=windowsterminal&logoColor=white)](#real-world-cs--it-lab-workflows)
+[![MCP Server](https://img.shields.io/badge/MCP-Server-6E56CF?style=flat)](#mcp-tools)
 [![License](https://img.shields.io/badge/License-MIT-2EA44F?style=flat)](LICENSE)
 
 Let your AI coding agent **run interactive terminal labs, drive client-server demos across split panes, test WSL/Linux environments, and capture crisp, shadow-free screenshots for lab reports**—completely hands-free and without stealing your mouse or keyboard focus.
