@@ -16,6 +16,7 @@ from winshot.capture import CaptureResult, WindowInfo
 from winshot.terminal import (
     TerminalCaptureResult,
     TerminalCloseResult,
+    TerminalReadResult,
     TerminalRunResult,
     TerminalSendResult,
     TerminalSession,
@@ -48,6 +49,7 @@ def test_mcp_server_registers_expected_tools_and_schemas() -> None:
         "terminal_open",
         "terminal_send",
         "terminal_capture",
+        "terminal_read",
         "terminal_close",
     }
 
@@ -91,7 +93,12 @@ def test_mcp_server_registers_expected_tools_and_schemas() -> None:
     } <= set(ts_props)
 
     tc_props = by_name["terminal_capture"].input_schema["properties"]
-    assert {"session_id", "output_path", "settle_ms", "include_image"} <= set(tc_props)
+    assert {"session_id", "output_path", "settle_ms", "include_image", "include_text"} <= set(
+        tc_props
+    )
+
+    tr_props = by_name["terminal_read"].input_schema["properties"]
+    assert {"session_id", "pane", "max_chars", "tail_lines"} <= set(tr_props)
 
     tx_props = by_name["terminal_close"].input_schema["properties"]
     assert {"session_id", "capture_final", "include_image"} <= set(tx_props)
@@ -264,6 +271,25 @@ def test_mcp_terminal_session_tools(monkeypatch: Any, tmp_path: Path) -> None:
     assert cap_res.structured_content is not None
     assert cap_res.structured_content["width"] == 80
     assert len(cap_res.content) == 2
+
+    monkeypatch.setattr(
+        server,
+        "_read_terminal_session_text",
+        lambda _sid, **_kwargs: TerminalReadResult(
+            session=session,
+            pane="all",
+            panes_text={"primary": "server ok", "split": "client ok"},
+            active_processes=True,
+            elapsed_seconds=0.05,
+        ),
+    )
+    read_res = asyncio.run(server.terminal_read(session_id="winshot_sess_1234"))
+    assert read_res.structured_content is not None
+    assert read_res.structured_content["panes"] == {
+        "primary": "server ok",
+        "split": "client ok",
+    }
+    assert read_res.structured_content["text"] == "server ok"
 
     monkeypatch.setattr(
         server,

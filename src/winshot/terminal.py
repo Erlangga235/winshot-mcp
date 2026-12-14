@@ -98,6 +98,23 @@ class SplitPaneConfig:
             raise ValueError(f"split_pane.ratio must be between 0.05 and 0.95, got {self.ratio}.")
 
 
+def _attach_text_fields(
+    payload: dict[str, Any],
+    panes_text: dict[str, str] | None,
+    *,
+    preferred_pane: str = "primary",
+) -> None:
+    if panes_text is None:
+        return
+    payload["panes"] = dict(panes_text)
+    if preferred_pane in panes_text:
+        payload["text"] = panes_text[preferred_pane]
+    elif panes_text:
+        payload["text"] = next(iter(panes_text.values()))
+    else:
+        payload["text"] = ""
+
+
 @dataclass(slots=True)
 class TerminalRunResult:
     """Combined result of running commands in an isolated Windows Terminal and capturing it."""
@@ -109,6 +126,7 @@ class TerminalRunResult:
     split_pane_used: bool
     settled: bool
     elapsed_seconds: float
+    panes_text: dict[str, str] | None = None
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
@@ -121,6 +139,7 @@ class TerminalRunResult:
             "settled": self.settled,
             "elapsed_seconds": round(self.elapsed_seconds, 3),
         }
+        _attach_text_fields(data, self.panes_text)
         if self.warnings:
             existing = data.get("warnings", [])
             data["warnings"] = list(dict.fromkeys([*existing, *self.warnings]))
@@ -172,6 +191,7 @@ class TerminalSessionOpenResult:
     active_processes: bool
     elapsed_seconds: float
     capture: CaptureResult | None = None
+    panes_text: dict[str, str] | None = None
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
@@ -181,6 +201,7 @@ class TerminalSessionOpenResult:
         data["session"] = self.session.metadata(active_processes=self.active_processes)
         data["settled"] = self.settled
         data["elapsed_seconds"] = round(self.elapsed_seconds, 3)
+        _attach_text_fields(data, self.panes_text, preferred_pane=self.session.active_pane)
         merged_warnings = list(dict.fromkeys([*(data.get("warnings", [])), *self.warnings]))
         if merged_warnings:
             data["warnings"] = merged_warnings
@@ -198,6 +219,7 @@ class TerminalSendResult:
     active_processes: bool
     elapsed_seconds: float
     capture: CaptureResult | None = None
+    panes_text: dict[str, str] | None = None
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
@@ -209,6 +231,7 @@ class TerminalSendResult:
         data["wait_mode"] = self.wait_mode
         data["settled"] = self.settled
         data["elapsed_seconds"] = round(self.elapsed_seconds, 3)
+        _attach_text_fields(data, self.panes_text, preferred_pane=self.pane)
         merged_warnings = list(dict.fromkeys([*(data.get("warnings", [])), *self.warnings]))
         if merged_warnings:
             data["warnings"] = merged_warnings
@@ -224,6 +247,7 @@ class TerminalCaptureResult:
     settled: bool
     active_processes: bool
     elapsed_seconds: float
+    panes_text: dict[str, str] | None = None
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
@@ -231,9 +255,31 @@ class TerminalCaptureResult:
         data["session"] = self.session.metadata(active_processes=self.active_processes)
         data["settled"] = self.settled
         data["elapsed_seconds"] = round(self.elapsed_seconds, 3)
+        _attach_text_fields(data, self.panes_text, preferred_pane=self.session.active_pane)
         merged_warnings = list(dict.fromkeys([*(data.get("warnings", [])), *self.warnings]))
         if merged_warnings:
             data["warnings"] = merged_warnings
+        return data
+
+
+@dataclass(slots=True)
+class TerminalReadResult:
+    """Result returned when reading text buffers from a managed Windows Terminal session."""
+
+    session: TerminalSession
+    pane: Literal["primary", "split", "all"]
+    panes_text: dict[str, str]
+    active_processes: bool
+    elapsed_seconds: float
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "session": self.session.metadata(active_processes=self.active_processes),
+            "pane": self.pane,
+            "elapsed_seconds": round(self.elapsed_seconds, 3),
+        }
+        preferred = self.session.active_pane if self.pane == "all" else self.pane
+        _attach_text_fields(data, self.panes_text, preferred_pane=preferred)
         return data
 
 
@@ -429,7 +475,7 @@ def send_text_to_hwnd(
     backend: Win32Backend,
     *,
     press_enter: bool = True,
-    char_delay: float = 0.001,
+    char_delay: float = 0.002,
 ) -> None:
     """Send text via UTF-16LE ``WM_CHAR`` messages (safe for non-BMP Unicode & multiline)."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -439,14 +485,38 @@ def send_text_to_hwnd(
 
     for line in lines:
         utf16_bytes = line.encode("utf-16-le")
+        prev_unit: int | None = None
         for idx in range(0, len(utf16_bytes), 2):
             code_unit = int.from_bytes(utf16_bytes[idx : idx + 2], "little")
+            if char_delay > 0 and prev_unit == code_unit:
+                # Extra spacing on repeated identical chars prevents XAML/PSReadLine double-reads.
+                time.sleep(max(char_delay, 0.004))
             backend.post_message(target_hwnd, WM_CHAR, code_unit, 0)
+            prev_unit = code_unit
             if char_delay > 0:
                 time.sleep(char_delay)
         if press_enter:
             time.sleep(0.02)
             backend.post_message(target_hwnd, WM_CHAR, 0x0D, 0)
+
+
+def read_terminal_panes(
+    hwnd: int,
+    backend: Win32Backend,
+    *,
+    max_chars: int = 8000,
+    tail_lines: int | None = None,
+) -> dict[str, str]:
+    """Read text buffers from Windows Terminal panes via UIA and map by pane key."""
+    raw_panes = backend.read_terminal_panes_text(hwnd, max_chars=max_chars)
+    panes: dict[str, str] = {}
+    for idx, text in enumerate(raw_panes):
+        key = "primary" if idx == 0 else ("split" if idx == 1 else f"pane_{idx}")
+        if tail_lines is not None and tail_lines > 0:
+            lines = text.splitlines()
+            text = "\n".join(lines[-tail_lines:])
+        panes[key] = text
+    return panes
 
 
 def _resolve_named_key(key: str) -> tuple[int, int]:
@@ -1099,6 +1169,7 @@ def open_terminal_session(
     idle_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
     wait_mode: Literal["visual", "idle"] = "visual",
     capture: bool = False,
+    include_text: bool = False,
     output_path: str | None = None,
     format: str = "png",
     include_base64: bool = False,
@@ -1217,6 +1288,7 @@ def open_terminal_session(
         if capture
         else None
     )
+    panes_text = read_terminal_panes(hwnd, be) if include_text else None
     active_procs = has_active_descendant_processes(tracked_shells, be)
     return TerminalSessionOpenResult(
         session=session,
@@ -1224,6 +1296,7 @@ def open_terminal_session(
         active_processes=active_procs,
         elapsed_seconds=time.monotonic() - start_time,
         capture=cap_result,
+        panes_text=panes_text,
         warnings=warnings,
     )
 
@@ -1239,6 +1312,7 @@ def send_terminal_input(
     timeout_seconds: float = 15.0,
     settle_ms: int = 400,
     capture: bool = True,
+    include_text: bool = True,
     output_path: str | None = None,
     format: str = "png",
     include_base64: bool = False,
@@ -1325,6 +1399,7 @@ def send_terminal_input(
             extra_warnings=warnings,
         )
 
+    panes_text = read_terminal_panes(session.hwnd, be) if include_text else None
     active_procs = has_active_descendant_processes(session.tracked_shell_pids, be)
     return TerminalSendResult(
         session=session,
@@ -1334,6 +1409,7 @@ def send_terminal_input(
         active_processes=active_procs,
         elapsed_seconds=time.monotonic() - start_time,
         capture=cap_result,
+        panes_text=panes_text,
         warnings=warnings,
     )
 
@@ -1344,6 +1420,7 @@ def capture_terminal_session(
     output_path: str | None = None,
     format: str = "png",
     include_base64: bool = False,
+    include_text: bool = True,
     settle_ms: int = 0,
     timeout_seconds: float = 10.0,
     backend: Win32Backend | None = None,
@@ -1384,6 +1461,7 @@ def capture_terminal_session(
         include_base64=include_base64,
         extra_warnings=warnings,
     )
+    panes_text = read_terminal_panes(session.hwnd, be) if include_text else None
     active_procs = has_active_descendant_processes(session.tracked_shell_pids, be)
     return TerminalCaptureResult(
         session=session,
@@ -1391,7 +1469,38 @@ def capture_terminal_session(
         settled=settled,
         active_processes=active_procs,
         elapsed_seconds=time.monotonic() - start_time,
+        panes_text=panes_text,
         warnings=warnings,
+    )
+
+
+def read_terminal_session_text(
+    session_id: str,
+    *,
+    pane: Literal["primary", "split", "all"] = "all",
+    max_chars: int = 8000,
+    tail_lines: int | None = None,
+    backend: Win32Backend | None = None,
+) -> TerminalReadResult:
+    """Read raw text buffers from an active winshot-managed Windows Terminal session."""
+    be = backend or get_default_backend()
+    be.ensure_dpi_aware()
+    session = _get_active_session(session_id, be)
+    if pane == "split" and not session.has_split_pane:
+        raise TerminalError(f"Terminal session {session_id!r} does not have a split pane.")
+
+    start_time = time.monotonic()
+    panes = read_terminal_panes(session.hwnd, be, max_chars=max_chars, tail_lines=tail_lines)
+    if pane != "all":
+        panes = {pane: panes[pane]} if pane in panes else {}
+    session.last_used_at = time.monotonic()
+    active_procs = has_active_descendant_processes(session.tracked_shell_pids, be)
+    return TerminalReadResult(
+        session=session,
+        pane=pane,
+        panes_text=panes,
+        active_processes=active_procs,
+        elapsed_seconds=time.monotonic() - start_time,
     )
 
 
@@ -1456,6 +1565,7 @@ def run_in_terminal_and_capture(
     pos: str | None = None,
     format: str = "png",
     include_base64: bool = False,
+    include_text: bool = True,
     wait_mode: Literal["idle", "visual"] = "idle",
     *,
     backend: Win32Backend | None = None,
@@ -1544,6 +1654,7 @@ def run_in_terminal_and_capture(
             include_base64=include_base64,
             extra_warnings=warnings,
         )
+        panes_text = read_terminal_panes(hwnd, be) if include_text else None
     finally:
         closed = close_terminal_window(hwnd, be)
         if not closed:
@@ -1559,5 +1670,6 @@ def run_in_terminal_and_capture(
         split_pane_used=split_cfg is not None,
         settled=settled,
         elapsed_seconds=time.monotonic() - start_time,
+        panes_text=panes_text,
         warnings=warnings,
     )

@@ -69,6 +69,7 @@ class FakeWin32Backend:
         self.deleted_dcs: list[int] = []
         self.deleted_objects: list[int] = []
         self.selected_objects: list[tuple[int, int]] = []
+        self.pane_texts: list[str] = []
         self._next_handle = 100
 
     def ensure_dpi_aware(self) -> None:
@@ -168,6 +169,9 @@ class FakeWin32Backend:
 
     def list_processes(self) -> list[ProcessInfo]:
         return list(self.processes)
+
+    def read_terminal_panes_text(self, hwnd: int, max_chars: int = 8000) -> list[str]:
+        return [text[:max_chars] for text in self.pane_texts]
 
 
 def test_compute_shadow_crop_box_standard_win11_inset() -> None:

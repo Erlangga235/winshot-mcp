@@ -27,6 +27,7 @@ from winshot.terminal import (
     encode_powershell_command,
     has_active_descendant_processes,
     open_terminal_session,
+    read_terminal_session_text,
     run_in_terminal_and_capture,
     send_keys_to_hwnd,
     send_terminal_input,
@@ -450,6 +451,10 @@ def test_terminal_session_open_send_capture_close_and_ttl(
 
         # Simulate a blocking server running in pane 1; wait_mode="visual" still settles!
         be.processes.append(ProcessInfo(99, 31, "python.exe"))
+        be.pane_texts = [
+            "PS> python server.py\nListening on 127.0.0.1:9000",
+            "PS> python client.py\nReply: OK",
+        ]
         send1 = send_terminal_input(
             sid,
             text="python server.py",
@@ -461,6 +466,14 @@ def test_terminal_session_open_send_capture_close_and_ttl(
         assert send1.settled is True
         assert send1.active_processes is True
         assert send1.pane == "primary"
+        assert send1.panes_text == {
+            "primary": "PS> python server.py\nListening on 127.0.0.1:9000",
+            "split": "PS> python client.py\nReply: OK",
+        }
+
+        read_split = read_terminal_session_text(sid, pane="split", tail_lines=1, backend=be)
+        assert read_split.panes_text == {"split": "Reply: OK"}
+        assert read_split.to_dict()["text"] == "Reply: OK"
 
         # Switch to split pane and send text + Ctrl+C
         send2 = send_terminal_input(

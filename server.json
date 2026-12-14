@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.Erlangga235/winshot-mcp",
+  "title": "WinShot MCP",
+  "description": "AI-ready Windows 11 isolated terminal automation, text readback, and offscreen lab screenshot MCP server.",
+  "repository": {
+    "url": "https://github.com/Erlangga235/winshot-mcp",
+    "source": "github"
+  },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "winshot-mcp",
+      "version": "0.2.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

@@ -17,6 +17,7 @@ from .terminal import (
     TerminalCaptureResult,
     TerminalCloseResult,
     TerminalError,
+    TerminalReadResult,
     TerminalRunResult,
     TerminalSendResult,
     TerminalSession,
@@ -26,11 +27,12 @@ from .terminal import (
     close_terminal_session,
     encode_powershell_command,
     open_terminal_session,
+    read_terminal_session_text,
     run_in_terminal_and_capture,
     send_terminal_input,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -42,6 +44,7 @@ __all__ = [
     "TerminalCaptureResult",
     "TerminalCloseResult",
     "TerminalError",
+    "TerminalReadResult",
     "TerminalRunResult",
     "TerminalSendResult",
     "TerminalSession",
@@ -57,6 +60,7 @@ __all__ = [
     "encode_powershell_command",
     "list_windows",
     "open_terminal_session",
+    "read_terminal_session_text",
     "run_in_terminal_and_capture",
     "send_terminal_input",
 ]

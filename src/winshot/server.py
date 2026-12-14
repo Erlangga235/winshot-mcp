@@ -19,6 +19,7 @@ from .terminal import DEFAULT_SESSION_TTL_SECONDS, SplitPaneConfig
 from .terminal import capture_terminal_session as _capture_terminal_session
 from .terminal import close_terminal_session as _close_terminal_session
 from .terminal import open_terminal_session as _open_terminal_session
+from .terminal import read_terminal_session_text as _read_terminal_session_text
 from .terminal import run_in_terminal_and_capture as _run_in_terminal_and_capture
 from .terminal import send_terminal_input as _send_terminal_input
 
@@ -26,8 +27,8 @@ mcp = MCPServer(
     "winshot_mcp",
     instructions=(
         "AI Terminal Lab & Assignment Automation MCP server for Windows 11. "
-        "Use terminal_open / terminal_send / terminal_capture / terminal_close for stateful "
-        "multi-step labs, interactive REPLs, and live client-server split-pane demos "
+        "Use terminal_open / terminal_send / terminal_read / terminal_capture / terminal_close "
+        "for stateful multi-step labs, interactive REPLs, and live client-server split-pane demos "
         "(use wait_mode='visual' when a background server remains running). "
         "Use run_in_terminal_and_capture for one-shot isolated terminal verification and "
         "report-ready screenshots. Use list_windows and capture_window to inspect and "
@@ -355,6 +356,14 @@ async def run_in_terminal_and_capture(
         bool,
         Field(description="Include base64-encoded image bytes in the JSON payload."),
     ] = False,
+    include_text: Annotated[
+        bool,
+        Field(
+            description=(
+                "Read and include terminal pane text buffers via UI Automation in the JSON payload."
+            )
+        ),
+    ] = True,
     wait_mode: Annotated[
         Literal["idle", "visual"],
         Field(
@@ -383,6 +392,7 @@ async def run_in_terminal_and_capture(
             pos=pos,
             format=format,
             include_base64=include_base64,
+            include_text=include_text,
             wait_mode=wait_mode,
         )
         payload = result.to_dict(include_base64=include_base64)
@@ -502,6 +512,10 @@ async def terminal_open(
         bool,
         Field(description="Include base64-encoded image bytes when capture is true."),
     ] = False,
+    include_text: Annotated[
+        bool,
+        Field(description="Read and include terminal pane text buffers in the JSON payload."),
+    ] = False,
 ) -> CallToolResult:
     """Spawn a persistent isolated Windows Terminal session scoped to winshot."""
     try:
@@ -520,6 +534,7 @@ async def terminal_open(
             idle_ttl_seconds=idle_ttl_seconds,
             wait_mode=wait_mode,
             capture=capture,
+            include_text=include_text,
             output_path=output_path,
             format=format,
             include_base64=include_base64,
@@ -611,6 +626,10 @@ async def terminal_send(
         bool,
         Field(description="Include base64-encoded image bytes in the JSON payload."),
     ] = False,
+    include_text: Annotated[
+        bool,
+        Field(description="Read and include terminal pane text buffers in the JSON payload."),
+    ] = True,
 ) -> CallToolResult:
     """Send text and/or control keys to an active winshot-managed terminal session."""
     try:
@@ -625,6 +644,7 @@ async def terminal_send(
             timeout_seconds=timeout_seconds,
             settle_ms=settle_ms,
             capture=capture,
+            include_text=include_text,
             output_path=output_path,
             format=format,
             include_base64=include_base64,
@@ -670,6 +690,10 @@ async def terminal_capture(
         bool,
         Field(description="Include base64-encoded image bytes in the JSON payload."),
     ] = False,
+    include_text: Annotated[
+        bool,
+        Field(description="Read and include terminal pane text buffers in the JSON payload."),
+    ] = True,
     settle_ms: Annotated[
         int,
         Field(
@@ -694,6 +718,7 @@ async def terminal_capture(
             output_path=output_path,
             format=format,
             include_base64=include_base64,
+            include_text=include_text,
             settle_ms=settle_ms,
             timeout_seconds=timeout_seconds,
         )
@@ -702,6 +727,56 @@ async def terminal_capture(
             payload,
             result.capture.output_path,
             include_image=include_image,
+        )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    name="terminal_read",
+    title="Read Terminal Text Buffers",
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+async def terminal_read(
+    session_id: Annotated[
+        str,
+        Field(description="Session ID returned by terminal_open."),
+    ],
+    pane: Annotated[
+        Literal["primary", "split", "all"],
+        Field(description="Which pane buffer to read: 'primary', 'split', or 'all'."),
+    ] = "all",
+    max_chars: Annotated[
+        int,
+        Field(description="Maximum characters to read per pane.", ge=100, le=100000),
+    ] = 8000,
+    tail_lines: Annotated[
+        Optional[int],
+        Field(
+            description="Optional limit returning only the last N lines per pane.",
+            ge=1,
+            le=2000,
+        ),
+    ] = None,
+) -> CallToolResult:
+    """Read raw text buffers from an active winshot-managed terminal session via UIA."""
+    try:
+        result = await asyncio.to_thread(
+            _read_terminal_session_text,
+            session_id,
+            pane=pane,
+            max_chars=max_chars,
+            tail_lines=tail_lines,
+        )
+        payload = result.to_dict()
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload, indent=2))],
+            structured_content=payload,
         )
     except Exception as exc:
         _raise_tool_error(exc)

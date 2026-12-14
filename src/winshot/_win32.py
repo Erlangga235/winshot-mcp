@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -30,6 +31,15 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 MAX_PATH = 260
+
+_UIA_CLASS_NAME_PROPERTY_ID = 30012
+_UIA_TEXT_PATTERN_ID = 10014
+_UIA_TREESCOPE_DESCENDANTS = 4
+_VT_BSTR = 8
+_COINIT_APARTMENTTHREADED = 2
+_CLSID_CUIAUTOMATION = uuid.UUID("{FF48DBA4-60EF-4201-AA87-54103EEF594E}").bytes_le
+_IID_IUIAUTOMATION = uuid.UUID("{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}").bytes_le
+_IID_IUIAUTOMATION_TEXT_PATTERN = uuid.UUID("{32EBA289-3583-42C9-9C59-3B6D9A1E9B6A}").bytes_le
 
 
 class Win32Error(RuntimeError):
@@ -105,6 +115,7 @@ class Win32Backend(Protocol):
     def print_window(self, hwnd: int, mem_dc: int, flags: int) -> bool: ...
     def get_dibits_bgra(self, mem_dc: int, bitmap: int, width: int, height: int) -> bytes: ...
     def list_processes(self) -> list[ProcessInfo]: ...
+    def read_terminal_panes_text(self, hwnd: int, max_chars: int = 8000) -> list[str]: ...
 
 
 if sys.platform == "win32":
@@ -139,6 +150,25 @@ if sys.platform == "win32":
             ("szExeFile", wintypes.WCHAR * MAX_PATH),
         ]
 
+    class _VARIANT_BSTR(ctypes.Structure):
+        _fields_ = [
+            ("vt", wintypes.WORD),
+            ("wReserved1", wintypes.WORD),
+            ("wReserved2", wintypes.WORD),
+            ("wReserved3", wintypes.WORD),
+            ("val", ctypes.c_void_p),
+            ("pad", ctypes.c_void_p),
+        ]
+
+    def _com_vcall(ptr: int, index: int, restype: Any, *argtypes: Any) -> Any:
+        vtbl = ctypes.cast(ctypes.c_void_p.from_address(ptr), ctypes.POINTER(ctypes.c_void_p))
+        fn_type = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+        return fn_type(vtbl[index])
+
+    def _com_release(ptr: int | None) -> None:
+        if ptr:
+            _com_vcall(ptr, 2, ctypes.c_ulong)(ptr)
+
     _ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
@@ -154,6 +184,8 @@ class CtypesWin32Backend:
         self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._ole32 = ctypes.WinDLL("ole32")
+        self._oleaut32 = ctypes.WinDLL("oleaut32")
         try:
             self._shcore: Any = ctypes.WinDLL("shcore", use_last_error=True)
         except OSError:
@@ -269,6 +301,25 @@ class CtypesWin32Backend:
 
         k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
         k.Process32NextW.restype = wintypes.BOOL
+
+        o = self._ole32
+        oa = self._oleaut32
+        o.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        o.CoInitializeEx.restype = ctypes.HRESULT
+        o.CoUninitialize.argtypes = []
+        o.CoUninitialize.restype = None
+        o.CoCreateInstance.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        o.CoCreateInstance.restype = ctypes.HRESULT
+        oa.SysAllocString.argtypes = [wintypes.LPCWSTR]
+        oa.SysAllocString.restype = ctypes.c_void_p
+        oa.SysFreeString.argtypes = [ctypes.c_void_p]
+        oa.SysFreeString.restype = None
 
     def ensure_dpi_aware(self) -> None:
         """Enable Per-Monitor v2 DPI awareness (fallback to shcore(2) / user32)."""
@@ -472,6 +523,130 @@ class CtypesWin32Backend:
             return processes
         finally:
             self._kernel32.CloseHandle(snap)
+
+    def read_terminal_panes_text(self, hwnd: int, max_chars: int = 8000) -> list[str]:
+        """Read clean text buffers from all ``TermControl`` panes in ``hwnd`` via UIA."""
+        co_hr = self._ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+        should_uninit = co_hr in (0, 1)
+        uia = ctypes.c_void_p()
+        root = ctypes.c_void_p()
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        try:
+            clsid = (ctypes.c_ubyte * 16).from_buffer_copy(_CLSID_CUIAUTOMATION)
+            iid = (ctypes.c_ubyte * 16).from_buffer_copy(_IID_IUIAUTOMATION)
+            hr = self._ole32.CoCreateInstance(
+                ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia)
+            )
+            if hr != 0 or not uia.value:
+                return []
+
+            hr = _com_vcall(
+                uia.value, 6, ctypes.HRESULT, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p)
+            )(uia.value, wintypes.HWND(hwnd), ctypes.byref(root))
+            if hr != 0 or not root.value:
+                return []
+
+            bstr_cls = self._oleaut32.SysAllocString("TermControl")
+            var = _VARIANT_BSTR(vt=_VT_BSTR, val=bstr_cls)
+            try:
+                hr = _com_vcall(
+                    uia.value,
+                    23,
+                    ctypes.HRESULT,
+                    ctypes.c_int,
+                    _VARIANT_BSTR,
+                    ctypes.POINTER(ctypes.c_void_p),
+                )(uia.value, _UIA_CLASS_NAME_PROPERTY_ID, var, ctypes.byref(cond))
+            finally:
+                self._oleaut32.SysFreeString(bstr_cls)
+            if hr != 0 or not cond.value:
+                return []
+
+            hr = _com_vcall(
+                root.value,
+                6,
+                ctypes.HRESULT,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(root.value, _UIA_TREESCOPE_DESCENDANTS, cond.value, ctypes.byref(arr))
+            if hr != 0 or not arr.value:
+                return []
+
+            length = ctypes.c_int(0)
+            _com_vcall(arr.value, 3, ctypes.HRESULT, ctypes.POINTER(ctypes.c_int))(
+                arr.value, ctypes.byref(length)
+            )
+
+            texts: list[str] = []
+            tp_iid = (ctypes.c_ubyte * 16).from_buffer_copy(_IID_IUIAUTOMATION_TEXT_PATTERN)
+            for idx in range(length.value):
+                text = self._extract_uia_text_from_array_item(arr.value, idx, tp_iid, max_chars)
+                if text is not None:
+                    texts.append(text)
+            return texts
+        finally:
+            _com_release(arr.value)
+            _com_release(cond.value)
+            _com_release(root.value)
+            _com_release(uia.value)
+            if should_uninit:
+                self._ole32.CoUninitialize()
+
+    def _extract_uia_text_from_array_item(
+        self,
+        arr_ptr: int,
+        index: int,
+        tp_iid: Any,
+        max_chars: int,
+    ) -> str | None:
+        elem = ctypes.c_void_p()
+        unk = ctypes.c_void_p()
+        tp = ctypes.c_void_p()
+        rng = ctypes.c_void_p()
+        try:
+            _com_vcall(
+                arr_ptr, 4, ctypes.HRESULT, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+            )(arr_ptr, index, ctypes.byref(elem))
+            if not elem.value:
+                return None
+
+            hr = _com_vcall(
+                elem.value, 16, ctypes.HRESULT, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+            )(elem.value, _UIA_TEXT_PATTERN_ID, ctypes.byref(unk))
+            if hr != 0 or not unk.value:
+                return None
+
+            hr = _com_vcall(
+                unk.value, 0, ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+            )(unk.value, ctypes.byref(tp_iid), ctypes.byref(tp))
+            if hr != 0 or not tp.value:
+                return None
+
+            hr = _com_vcall(tp.value, 7, ctypes.HRESULT, ctypes.POINTER(ctypes.c_void_p))(
+                tp.value, ctypes.byref(rng)
+            )
+            if hr != 0 or not rng.value:
+                return None
+
+            bstr_out = ctypes.c_void_p()
+            hr = _com_vcall(
+                rng.value, 12, ctypes.HRESULT, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+            )(rng.value, max_chars, ctypes.byref(bstr_out))
+            if hr != 0 or not bstr_out.value:
+                return None
+            try:
+                raw = ctypes.wstring_at(bstr_out.value)
+            finally:
+                self._oleaut32.SysFreeString(bstr_out.value)
+            lines = [line.rstrip() for line in raw.replace("\r\n", "\n").split("\n")]
+            return "\n".join(lines).strip()
+        finally:
+            _com_release(rng.value)
+            _com_release(tp.value)
+            _com_release(unk.value)
+            _com_release(elem.value)
 
 
 _DEFAULT_BACKEND: CtypesWin32Backend | None = None

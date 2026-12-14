@@ -72,7 +72,35 @@ Copy-paste these prompts directly into your AI coding assistant (Antigravity, Cl
 - **Python:** 3.10+
 - **Terminal:** Windows Terminal (`wt.exe`) for terminal automation
 
-### Option 1: Setup with an AI Agent
+### Option 1: Zero-Clone Setup with `uvx` (Recommended)
+
+Add this directly to your MCP client config (`mcp_config.json`, `claude_desktop_config.json`, or `.cursor/mcp.json`) once published to PyPI:
+
+```json
+{
+  "mcpServers": {
+    "winshot": {
+      "command": "uvx",
+      "args": ["winshot-mcp"]
+    }
+  }
+}
+```
+
+Or install directly from GitHub via `uvx`:
+
+```json
+{
+  "mcpServers": {
+    "winshot": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/Erlangga235/winshot-mcp.git", "winshot-mcp"]
+    }
+  }
+}
+```
+
+### Option 2: Setup with an AI Agent
 
 Paste this prompt into Antigravity, Claude Code, Cursor, or Codex to check prerequisites, install dependencies, register the MCP server, and verify it on Windows:
 
@@ -92,7 +120,7 @@ Set up the winshot-mcp server from https://github.com/Erlangga235/winshot-mcp.gi
 5. Tell me to reload the MCP client, then confirm `list_windows` works.
 ```
 
-### Option 2: Manual Setup
+### Option 3: Manual Local Clone Setup
 
 **Using `uv` (recommended):**
 
@@ -146,15 +174,16 @@ Or using the `.venv` executable directly:
 | Tool | Use Case | Description |
 | --- | --- | --- |
 | `terminal_open` | Interactive sessions | Open an isolated Windows Terminal session (with optional `split_pane`) and return `session_id`. |
-| `terminal_send` | Auto-input & keys | Type `text`, send special `keys` (`ctrl+c`, `ctrl+d`, `enter`, `tab`, arrows), switch `pane`, and capture. |
-| `terminal_capture` | Mid-run snapshots | Capture the current frame of an open `session_id` offscreen without closing it. |
+| `terminal_send` | Auto-input & keys | Type `text`, send special `keys` (`ctrl+c`, `ctrl+d`, `enter`, `tab`, arrows), switch `pane`, read text, and capture. |
+| `terminal_read` | Text readback | Read raw terminal pane text buffers (`primary`, `split`, or `all`) offscreen via Windows UI Automation. |
+| `terminal_capture` | Mid-run snapshots | Capture the current frame and text of an open `session_id` offscreen without closing it. |
 | `terminal_close` | Cleanup | Close only the spawned `session_id` window (optionally capturing a final image). |
-| `run_in_terminal_and_capture` | One-shot runs | Spawn an isolated terminal (with optional `split_pane`), run commands, wait, capture, and close. |
+| `run_in_terminal_and_capture` | One-shot runs | Spawn an isolated terminal (with optional `split_pane`), run commands, wait, return text + PNG, and close. |
 | `list_windows` | Window discovery | List visible desktop windows with `hwnd`, title, process, PID, and DWM bounds. |
 | `capture_window` | GUI app capture | Capture any desktop window (Wireshark, Packet Tracer, browser, editor) offscreen with shadow crop. |
 
 <details>
-<summary>Parameter reference for all 7 MCP tools</summary>
+<summary>Parameter reference for all MCP tools</summary>
 
 ### `terminal_open`
 
@@ -174,6 +203,7 @@ Or using the `.venv` executable directly:
 | `capture` | boolean | false | Capture an initial screenshot on open |
 | `output_path` / `format` | string \| null / string | null / png | Output path and format (`png`, `jpeg`, `webp`, `bmp`) when `capture` is true |
 | `include_image` / `include_base64` | boolean | false | Attach an MCP image block or base64 payload when `capture` is true |
+| `include_text` | boolean | false | Read and include terminal pane text buffers via UIA in JSON output |
 
 ### `terminal_send`
 
@@ -187,8 +217,18 @@ Or using the `.venv` executable directly:
 | `wait_mode` | string | visual | `visual` (settle frame without waiting for background processes), `idle` (wait for child exit), or `none` |
 | `timeout_seconds` / `settle_ms` | number / integer | 15.0 / 400 | Wait timeout and frame stability threshold |
 | `capture` | boolean | true | Capture a screenshot after sending input |
+| `include_text` | boolean | true | Read and include terminal pane text buffers (`text` + `panes`) in JSON output |
 | `output_path` / `format` | string \| null / string | null / png | Output path and format (`png`, `jpeg`, `webp`, `bmp`) |
 | `include_image` / `include_base64` | boolean | false | Attach an MCP image block or base64 payload |
+
+### `terminal_read`
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `session_id` | string | required | Session ID returned by `terminal_open` |
+| `pane` | string | all | Which pane buffer to read: `primary`, `split`, or `all` |
+| `max_chars` | integer | 8000 | Maximum characters to read per pane |
+| `tail_lines` | integer \| null | null | Optional limit returning only the last N lines per pane |
 
 ### `terminal_capture`
 
@@ -197,6 +237,7 @@ Or using the `.venv` executable directly:
 | `session_id` | string | required | Session ID returned by `terminal_open` |
 | `output_path` / `format` | string \| null / string | null / png | Destination image path and format (`png`, `jpeg`, `webp`, `bmp`) |
 | `settle_ms` / `timeout_seconds` | integer / number | 0 / 10.0 | Optional visual settle hold before capture (`0` = immediate) |
+| `include_text` | boolean | true | Read and include terminal pane text buffers (`text` + `panes`) in JSON output |
 | `include_image` / `include_base64` | boolean | false | Attach an MCP image block or base64 payload |
 
 ### `terminal_close`
@@ -222,6 +263,7 @@ Or using the `.venv` executable directly:
 | `settle_ms` | integer | 400 | Frame-stability hold duration |
 | `wait_mode` | string | idle | `idle` waits for child processes to exit; `visual` settles by frame stability |
 | `output_path` / `pos` / `format` | string \| null / string | null / png | Destination path, window `x,y` position, and image format |
+| `include_text` | boolean | true | Read and include terminal pane text buffers via UIA in JSON output |
 | `include_image` / `include_base64` | boolean | false | Attach an MCP image block or base64 payload |
 
 ### `list_windows`
@@ -276,7 +318,8 @@ winshot run --cols 120 --rows 28 `
 
 1. **Offscreen capture:** Enables per-monitor DPI awareness, renders the target window surface via `PrintWindow` (`PW_RENDERFULLCONTENT`) into a memory bitmap, and crops to `DWMWA_EXTENDED_FRAME_BOUNDS` to strip invisible Windows 11 shadow borders.
 2. **Unfocused terminal control:** Launches an isolated named Windows Terminal session, passes PowerShell startup paths as UTF-16LE base64 (`-EncodedCommand`) to avoid `wt.exe` `;` delimiter conflicts, switches panes via `wt.exe move-focus`, and sends text/control keys directly to the XAML `InputSite` host via `WM_CHAR` and `WM_KEYDOWN`/`WM_KEYUP`.
-3. **Deterministic waiting:** Polls active child processes (excluding console/WSL2 session host infrastructure like `conhost.exe`, `openconsole.exe`, `wslhost.exe`, `wslrelay.exe`) alongside cursor-blink-tolerant frame diffs until output settles, then closes only the spawned window handle.
+3. **Offscreen text readback:** Reads clean text buffers from each `TermControl` pane via native `ctypes` Windows UI Automation (`IUIAutomationTextPattern`), without stealing focus or touching the clipboard.
+4. **Deterministic waiting:** Polls active child processes (excluding console/WSL2 session host infrastructure like `conhost.exe`, `openconsole.exe`, `wslhost.exe`, `wslrelay.exe`) alongside cursor-blink-tolerant frame diffs until output settles, then closes only the spawned window handle.
 
 | Topic | Behavior |
 | --- | --- |

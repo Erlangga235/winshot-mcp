@@ -1,6 +1,6 @@
 [project]
 name = "winshot-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "AI-ready Windows 11 isolated terminal automation and offscreen lab screenshot MCP server and CLI"
 readme = "README.md"
 license = { text = "MIT" }
@@ -37,6 +37,11 @@ dependencies = [
     "pillow>=10.0",
     "pydantic>=2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Erlangga235/winshot-mcp"
+Repository = "https://github.com/Erlangga235/winshot-mcp"
+Issues = "https://github.com/Erlangga235/winshot-mcp/issues"
 
 [project.optional-dependencies]
 dev = [

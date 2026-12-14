@@ -19,6 +19,7 @@ from winshot.terminal import (
     close_terminal_session,
     get_wt_windows,
     open_terminal_session,
+    read_terminal_session_text,
     run_in_terminal_and_capture,
     send_terminal_input,
 )
@@ -157,7 +158,13 @@ def test_live_terminal_session_split_and_interactive_send(tmp_path: Path) -> Non
             output_path=str(out_png),
         )
         assert send_split.pane == "split"
+        assert send_split.panes_text is not None
+        assert "primary-pane-ok" in send_split.panes_text.get("primary", "")
+        assert "split-pane-ok" in send_split.panes_text.get("split", "")
         assert out_png.exists()
+
+        read_res = read_terminal_session_text(sid, pane="split")
+        assert "split-pane-ok" in read_res.panes_text.get("split", "")
 
         cap_png = tmp_path / "session_cap.png"
         cap = capture_terminal_session(sid, output_path=str(cap_png))
