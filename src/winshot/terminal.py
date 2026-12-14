@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -15,6 +17,8 @@ from PIL import Image, ImageChops
 from ._win32 import (
     WM_CHAR,
     WM_CLOSE,
+    WM_KEYDOWN,
+    WM_KEYUP,
     Win32Backend,
     Win32Error,
     get_default_backend,
@@ -30,6 +34,31 @@ from .capture import (
 
 WT_WINDOW_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
 WT_INPUT_SITE_CLASS = "Windows.UI.Input.InputSite.WindowClass"
+DEFAULT_SESSION_TTL_SECONDS = 600.0
+_CHAR_KEY_MAP: dict[str, int] = {
+    "enter": 0x0D,
+    "return": 0x0D,
+    "tab": 0x09,
+    "backspace": 0x08,
+    "bs": 0x08,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+}
+_VK_KEY_MAP: dict[str, int] = {
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "home": 0x24,
+    "end": 0x23,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "page_up": 0x21,
+    "pgup": 0x21,
+    "page_down": 0x22,
+    "pgdn": 0x22,
+}
 SHELL_EXE_NAMES = frozenset(
     {
         "powershell.exe",
@@ -43,7 +72,7 @@ SHELL_EXE_NAMES = frozenset(
     }
 )
 TERMINAL_HOST_EXES = frozenset({"windowsterminal.exe", "openconsole.exe", "conhost.exe"})
-IGNORED_CHILD_EXES = frozenset({"conhost.exe", "openconsole.exe"})
+IGNORED_CHILD_EXES = frozenset({"conhost.exe", "openconsole.exe", "wslhost.exe", "wslrelay.exe"})
 
 
 class TerminalError(Win32Error):
@@ -95,6 +124,139 @@ class TerminalRunResult:
         if self.warnings:
             existing = data.get("warnings", [])
             data["warnings"] = list(dict.fromkeys([*existing, *self.warnings]))
+        return data
+
+
+@dataclass(slots=True)
+class TerminalSession:
+    """Tracked state for an isolated Windows Terminal session spawned by winshot."""
+
+    session_id: str
+    hwnd: int
+    profile: str
+    workdir: str | None
+    has_split_pane: bool
+    split_direction: Literal["horizontal", "vertical"] | None
+    split_profile: str | None
+    active_pane: Literal["primary", "split"]
+    primary_shell_pids: set[int]
+    split_shell_pids: set[int]
+    tracked_shell_pids: set[int]
+    created_at: float
+    last_used_at: float
+    idle_ttl_seconds: float
+    wt_executable: str
+
+    def metadata(self, *, active_processes: bool) -> dict[str, Any]:
+        """Return JSON-serializable session metadata."""
+        return {
+            "session_id": self.session_id,
+            "hwnd": self.hwnd,
+            "profile": self.profile,
+            "workdir": self.workdir,
+            "has_split_pane": self.has_split_pane,
+            "split_direction": self.split_direction,
+            "split_profile": self.split_profile,
+            "active_pane": self.active_pane,
+            "active_processes": active_processes,
+            "idle_ttl_seconds": self.idle_ttl_seconds,
+        }
+
+
+@dataclass(slots=True)
+class TerminalSessionOpenResult:
+    """Result returned when opening an isolated Windows Terminal session."""
+
+    session: TerminalSession
+    settled: bool
+    active_processes: bool
+    elapsed_seconds: float
+    capture: CaptureResult | None = None
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
+        data: dict[str, Any] = (
+            self.capture.to_dict(include_base64=include_base64) if self.capture is not None else {}
+        )
+        data["session"] = self.session.metadata(active_processes=self.active_processes)
+        data["settled"] = self.settled
+        data["elapsed_seconds"] = round(self.elapsed_seconds, 3)
+        merged_warnings = list(dict.fromkeys([*(data.get("warnings", [])), *self.warnings]))
+        if merged_warnings:
+            data["warnings"] = merged_warnings
+        return data
+
+
+@dataclass(slots=True)
+class TerminalSendResult:
+    """Result returned after sending text/keys to a managed Windows Terminal session."""
+
+    session: TerminalSession
+    pane: Literal["primary", "split"]
+    wait_mode: Literal["visual", "idle", "none"]
+    settled: bool
+    active_processes: bool
+    elapsed_seconds: float
+    capture: CaptureResult | None = None
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
+        data: dict[str, Any] = (
+            self.capture.to_dict(include_base64=include_base64) if self.capture is not None else {}
+        )
+        data["session"] = self.session.metadata(active_processes=self.active_processes)
+        data["pane"] = self.pane
+        data["wait_mode"] = self.wait_mode
+        data["settled"] = self.settled
+        data["elapsed_seconds"] = round(self.elapsed_seconds, 3)
+        merged_warnings = list(dict.fromkeys([*(data.get("warnings", [])), *self.warnings]))
+        if merged_warnings:
+            data["warnings"] = merged_warnings
+        return data
+
+
+@dataclass(slots=True)
+class TerminalCaptureResult:
+    """Result returned when capturing a managed Windows Terminal session."""
+
+    session: TerminalSession
+    capture: CaptureResult
+    settled: bool
+    active_processes: bool
+    elapsed_seconds: float
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
+        data = self.capture.to_dict(include_base64=include_base64)
+        data["session"] = self.session.metadata(active_processes=self.active_processes)
+        data["settled"] = self.settled
+        data["elapsed_seconds"] = round(self.elapsed_seconds, 3)
+        merged_warnings = list(dict.fromkeys([*(data.get("warnings", [])), *self.warnings]))
+        if merged_warnings:
+            data["warnings"] = merged_warnings
+        return data
+
+
+@dataclass(slots=True)
+class TerminalCloseResult:
+    """Result returned after closing a managed Windows Terminal session."""
+
+    session_id: str
+    hwnd: int
+    closed: bool
+    capture: CaptureResult | None = None
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self, include_base64: bool = False) -> dict[str, Any]:
+        data: dict[str, Any] = (
+            self.capture.to_dict(include_base64=include_base64) if self.capture is not None else {}
+        )
+        data["session_id"] = self.session_id
+        data["hwnd"] = self.hwnd
+        data["closed"] = self.closed
+        merged_warnings = list(dict.fromkeys([*(data.get("warnings", [])), *self.warnings]))
+        if merged_warnings:
+            data["warnings"] = merged_warnings
         return data
 
 
@@ -216,6 +378,16 @@ def build_wt_split_args(
     return args
 
 
+def build_wt_move_focus_args(
+    window_id: str,
+    direction: Literal["up", "down", "left", "right", "first", "previous", "nextInOrder"],
+    *,
+    wt_executable: str = "wt.exe",
+) -> list[str]:
+    """Build ``wt.exe -w <id> move-focus <direction>`` arguments."""
+    return [wt_executable, "-w", window_id, "move-focus", direction]
+
+
 def _non_ps_path_prepend_command(profile: str, prepend: str) -> str:
     low = profile.lower()
     if "command prompt" in low or low == "cmd":
@@ -277,6 +449,38 @@ def send_text_to_hwnd(
             backend.post_message(target_hwnd, WM_CHAR, 0x0D, 0)
 
 
+def _resolve_named_key(key: str) -> tuple[int, int]:
+    """Return ``(win32_msg, code)`` for a supported key name or ``ctrl+<a-z>`` combo."""
+    norm = key.strip().lower().replace("-", "+")
+    if norm in _CHAR_KEY_MAP:
+        return WM_CHAR, _CHAR_KEY_MAP[norm]
+    if norm in _VK_KEY_MAP:
+        return WM_KEYDOWN, _VK_KEY_MAP[norm]
+    if norm.startswith("ctrl+") and len(norm) == 6 and "a" <= norm[5] <= "z":
+        return WM_CHAR, ord(norm[5]) - ord("a") + 1
+    supported = sorted([*_CHAR_KEY_MAP, *_VK_KEY_MAP, "ctrl+<a-z>"])
+    raise ValueError(f"Unsupported key {key!r}. Supported keys: {', '.join(supported)}.")
+
+
+def send_keys_to_hwnd(
+    target_hwnd: int,
+    keys: Sequence[str],
+    backend: Win32Backend,
+    *,
+    key_delay: float = 0.02,
+) -> None:
+    """Send named control/navigation keys via ``WM_CHAR`` or ``WM_KEYDOWN``/``WM_KEYUP``."""
+    for key in keys:
+        msg, code = _resolve_named_key(key)
+        if msg == WM_CHAR:
+            backend.post_message(target_hwnd, WM_CHAR, code, 0)
+        else:
+            backend.post_message(target_hwnd, WM_KEYDOWN, code, 0)
+            backend.post_message(target_hwnd, WM_KEYUP, code, 0)
+        if key_delay > 0:
+            time.sleep(key_delay)
+
+
 def compute_frame_diff_ratio(
     img_a: Image.Image,
     img_b: Image.Image,
@@ -325,16 +529,22 @@ def has_active_descendant_processes(tracked_shell_pids: set[int], backend: Win32
     if not tracked_shell_pids:
         return False
     processes = backend.list_processes()
+    exe_by_pid: dict[int, str] = {}
     children_by_parent: dict[int, list[tuple[int, str]]] = {}
     for proc in processes:
-        children_by_parent.setdefault(proc.parent_pid, []).append((proc.pid, proc.exe_name.lower()))
+        low_exe = proc.exe_name.lower()
+        exe_by_pid[proc.pid] = low_exe
+        children_by_parent.setdefault(proc.parent_pid, []).append((proc.pid, low_exe))
 
     stack = list(tracked_shell_pids)
     visited = set(tracked_shell_pids)
     while stack:
         pid = stack.pop()
+        parent_exe = exe_by_pid.get(pid, "")
         for child_pid, child_exe in children_by_parent.get(pid, ()):
-            if child_exe not in IGNORED_CHILD_EXES:
+            # WSL2 terminals launch wsl.exe -> wsl.exe -> wslhost.exe as session infrastructure.
+            is_wsl_infra = parent_exe == "wsl.exe" and child_exe == "wsl.exe"
+            if child_exe not in IGNORED_CHILD_EXES and not is_wsl_infra:
                 return True
             if child_pid not in visited:
                 visited.add(child_pid)
@@ -418,6 +628,7 @@ def wait_until_settled(
     require_change_first: bool = False,
     poll_interval: float = 0.10,
     cursor_blink_tolerance: float = 0.002,
+    ignore_active_processes: bool = False,
 ) -> tuple[
     tuple[Image.Image, WindowInfo, list[str], tuple[int, int], tuple[int, int, int, int] | None],
     bool,
@@ -436,7 +647,11 @@ def wait_until_settled(
 
     while True:
         now = time.monotonic()
-        busy = has_active_descendant_processes(tracked_shell_pids, backend)
+        busy = (
+            False
+            if ignore_active_processes
+            else has_active_descendant_processes(tracked_shell_pids, backend)
+        )
         frame = _try_capture_frame(hwnd, backend)
 
         if frame is not None:
@@ -555,6 +770,7 @@ def _run_commands_in_active_pane(
     timeout_seconds: float,
     settle_ms: int,
     backend: Win32Backend,
+    ignore_active_processes: bool = False,
 ) -> tuple[
     tuple[Image.Image, WindowInfo, list[str], tuple[int, int], tuple[int, int, int, int] | None],
     bool,
@@ -566,15 +782,17 @@ def _run_commands_in_active_pane(
             timeout_seconds=timeout_seconds,
             settle_ms=settle_ms,
             backend=backend,
+            ignore_active_processes=ignore_active_processes,
         )
 
     target = find_input_site(hwnd, backend)
     baseline_frame = _try_capture_frame(hwnd, backend)
     baseline_img = baseline_frame[0] if baseline_frame else None
     last_frame = baseline_frame
+    deadline = time.monotonic() + max(1.0, timeout_seconds)
 
     for cmd in commands:
-        deadline_remaining = max(1.0, timeout_seconds)
+        deadline_remaining = max(0.5, deadline - time.monotonic())
         send_text_to_hwnd(target, cmd, backend)
         # Allow ConPTY/shell a brief moment to spawn any child process before polling idle.
         time.sleep(0.12)
@@ -586,6 +804,7 @@ def _run_commands_in_active_pane(
             backend=backend,
             baseline_image=baseline_img,
             require_change_first=False,
+            ignore_active_processes=ignore_active_processes,
         )
         baseline_img = frame[0]
         last_frame = frame
@@ -594,6 +813,633 @@ def _run_commands_in_active_pane(
 
     assert last_frame is not None
     return last_frame, True
+
+
+def _finalize_frame_capture(
+    frame: tuple[
+        Image.Image, WindowInfo, list[str], tuple[int, int], tuple[int, int, int, int] | None
+    ],
+    *,
+    output_path: str | None,
+    format: str,
+    include_base64: bool,
+    extra_warnings: Sequence[str] = (),
+) -> CaptureResult:
+    img, info, cap_warnings, uncropped_size, crop_box = frame
+    resolved_path = resolve_output_path(output_path, format, prefix="winshot_wt")
+    fmt_upper = "JPEG" if format.lower() in ("jpg", "jpeg") else format.upper()
+    img.save(resolved_path, format=fmt_upper)
+    b64 = encode_image_base64(img, format) if include_base64 else None
+    return CaptureResult(
+        output_path=str(resolved_path.resolve()),
+        format="jpeg" if format.lower() == "jpg" else format.lower(),
+        width=img.width,
+        height=img.height,
+        uncropped_size=uncropped_size,
+        crop_box=crop_box,
+        cropped_shadow=crop_box is not None,
+        window=info,
+        warnings=list(dict.fromkeys([*cap_warnings, *extra_warnings])),
+        base64_data=b64,
+    )
+
+
+def _split_focus_direction(
+    split_direction: Literal["horizontal", "vertical"] | None,
+) -> Literal["down", "right"]:
+    return "down" if split_direction == "horizontal" else "right"
+
+
+def _focus_terminal_pane(
+    window_id: str,
+    pane: Literal["primary", "split"],
+    *,
+    split_direction: Literal["horizontal", "vertical"] | None,
+    wt_executable: str,
+    run_fn: Callable[..., Any],
+) -> None:
+    direction: Literal["first", "down", "right"] = (
+        "first" if pane == "primary" else _split_focus_direction(split_direction)
+    )
+    args = build_wt_move_focus_args(window_id, direction, wt_executable=wt_executable)
+    run_fn(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.10)
+
+
+def _setup_split_and_run_initial(
+    *,
+    window_id: str,
+    hwnd: int,
+    profile: str,
+    workdir: str | None,
+    primary_cmds: list[str],
+    split_cfg: SplitPaneConfig | None,
+    primary_shells: set[int],
+    overall_deadline: float,
+    settle_ms: int,
+    wt_path: str,
+    backend: Win32Backend,
+    run_fn: Callable[..., Any],
+    ignore_active_processes: bool,
+    focus_primary_if_idle: bool = False,
+) -> tuple[
+    tuple[Image.Image, WindowInfo, list[str], tuple[int, int], tuple[int, int, int, int] | None],
+    bool,
+    set[int],
+    Literal["primary", "split"],
+]:
+    tracked_shells = set(primary_shells)
+    split_shells: set[int] = set()
+    active_pane: Literal["primary", "split"] = "primary"
+
+    if split_cfg is not None:
+        pre_split_shells = snapshot_shell_pids(backend)
+        pre_split_frame = _try_capture_frame(hwnd, backend)
+        pre_split_img = pre_split_frame[0] if pre_split_frame else None
+        split_args = build_wt_split_args(
+            window_id,
+            split_cfg,
+            default_profile=profile,
+            default_workdir=workdir,
+            wt_executable=wt_path,
+        )
+        run_fn(
+            split_args,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        split_shells = _wait_for_new_pane_ready(
+            hwnd,
+            pre_split_shells,
+            pre_split_img,
+            timeout_seconds=min(15.0, max(2.0, overall_deadline - time.monotonic())),
+            settle_ms=settle_ms,
+            backend=backend,
+        )
+        tracked_shells |= split_shells
+        active_pane = "split"
+
+        pane2_cmds = _normalize_commands(split_cfg.commands)
+        settled = True
+        frame: (
+            tuple[
+                Image.Image,
+                WindowInfo,
+                list[str],
+                tuple[int, int],
+                tuple[int, int, int, int] | None,
+            ]
+            | None
+        ) = None
+
+        if primary_cmds:
+            _focus_terminal_pane(
+                window_id,
+                "primary",
+                split_direction=split_cfg.direction,
+                wt_executable=wt_path,
+                run_fn=run_fn,
+            )
+            active_pane = "primary"
+            frame, primary_settled = _run_commands_in_active_pane(
+                hwnd,
+                primary_cmds,
+                primary_shells,
+                timeout_seconds=max(1.0, overall_deadline - time.monotonic()),
+                settle_ms=settle_ms,
+                backend=backend,
+                ignore_active_processes=ignore_active_processes,
+            )
+            settled = settled and primary_settled
+            if pane2_cmds:
+                _focus_terminal_pane(
+                    window_id,
+                    "split",
+                    split_direction=split_cfg.direction,
+                    wt_executable=wt_path,
+                    run_fn=run_fn,
+                )
+                active_pane = "split"
+                frame, pane2_settled = _run_commands_in_active_pane(
+                    hwnd,
+                    pane2_cmds,
+                    split_shells,
+                    timeout_seconds=max(1.0, overall_deadline - time.monotonic()),
+                    settle_ms=settle_ms,
+                    backend=backend,
+                    ignore_active_processes=ignore_active_processes,
+                )
+                settled = settled and pane2_settled
+        elif pane2_cmds:
+            frame, pane2_settled = _run_commands_in_active_pane(
+                hwnd,
+                pane2_cmds,
+                split_shells,
+                timeout_seconds=max(1.0, overall_deadline - time.monotonic()),
+                settle_ms=settle_ms,
+                backend=backend,
+                ignore_active_processes=ignore_active_processes,
+            )
+            settled = settled and pane2_settled
+        else:
+            if focus_primary_if_idle:
+                _focus_terminal_pane(
+                    window_id,
+                    "primary",
+                    split_direction=split_cfg.direction,
+                    wt_executable=wt_path,
+                    run_fn=run_fn,
+                )
+                active_pane = "primary"
+            frame = _try_capture_frame(hwnd, backend)
+            if frame is None:
+                frame = capture_window_image(
+                    hwnd, crop_shadow=True, restore_minimized=False, backend=backend
+                )
+
+        assert frame is not None
+        return frame, settled, split_shells, active_pane
+
+    if primary_cmds:
+        frame, settled = _run_commands_in_active_pane(
+            hwnd,
+            primary_cmds,
+            primary_shells,
+            timeout_seconds=max(1.0, overall_deadline - time.monotonic()),
+            settle_ms=settle_ms,
+            backend=backend,
+            ignore_active_processes=ignore_active_processes,
+        )
+    else:
+        frame = _try_capture_frame(hwnd, backend)
+        if frame is None:
+            frame = capture_window_image(
+                hwnd, crop_shadow=True, restore_minimized=False, backend=backend
+            )
+        settled = True
+    return frame, settled, split_shells, active_pane
+
+
+_SESSION_LOCK = threading.Lock()
+_SESSIONS: dict[str, TerminalSession] = {}
+
+
+def _reap_expired_sessions(
+    backend: Win32Backend,
+    *,
+    exclude_session_id: str | None = None,
+) -> None:
+    now = time.monotonic()
+    to_close: list[TerminalSession] = []
+    with _SESSION_LOCK:
+        for sid, sess in list(_SESSIONS.items()):
+            if sid == exclude_session_id:
+                continue
+            if not backend.is_window(sess.hwnd):
+                _SESSIONS.pop(sid, None)
+            elif (now - sess.last_used_at) > sess.idle_ttl_seconds:
+                _SESSIONS.pop(sid, None)
+                to_close.append(sess)
+    for sess in to_close:
+        try:
+            close_terminal_window(sess.hwnd, backend)
+        except Exception:
+            pass
+
+
+def _get_active_session(session_id: str, backend: Win32Backend) -> TerminalSession:
+    _reap_expired_sessions(backend)
+    with _SESSION_LOCK:
+        sess = _SESSIONS.get(session_id)
+    if sess is None:
+        raise TerminalError(f"Unknown or closed terminal session_id {session_id!r}.")
+    if not backend.is_window(sess.hwnd):
+        with _SESSION_LOCK:
+            _SESSIONS.pop(session_id, None)
+        raise TerminalError(
+            f"Terminal session {session_id!r} window (HWND {sess.hwnd}) is no longer open."
+        )
+    return sess
+
+
+def close_all_terminal_sessions(backend: Win32Backend | None = None) -> int:
+    """Close all active winshot-managed Windows Terminal sessions cleanly."""
+    with _SESSION_LOCK:
+        sessions = list(_SESSIONS.values())
+        _SESSIONS.clear()
+    if not sessions:
+        return 0
+    be = backend or get_default_backend()
+    closed_count = 0
+    for sess in sessions:
+        try:
+            if close_terminal_window(sess.hwnd, be):
+                closed_count += 1
+        except Exception:
+            pass
+    return closed_count
+
+
+atexit.register(close_all_terminal_sessions)
+
+
+def open_terminal_session(
+    *,
+    profile: str = "Windows PowerShell",
+    workdir: str | None = None,
+    cols: int = 120,
+    rows: int = 30,
+    split_pane: SplitPaneConfig | dict[str, Any] | None = None,
+    env_prepend_path: str | Sequence[str] | None = None,
+    commands: str | Sequence[str] = (),
+    pos: str | None = None,
+    timeout_seconds: float = 30.0,
+    settle_ms: int = 400,
+    idle_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
+    wait_mode: Literal["visual", "idle"] = "visual",
+    capture: bool = False,
+    output_path: str | None = None,
+    format: str = "png",
+    include_base64: bool = False,
+    backend: Win32Backend | None = None,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> TerminalSessionOpenResult:
+    """Spawn an isolated persistent Windows Terminal session managed by winshot."""
+    be = backend or get_default_backend()
+    be.ensure_dpi_aware()
+    _reap_expired_sessions(be)
+
+    wt_path = shutil.which("wt.exe")
+    if wt_path is None:
+        raise TerminalError(
+            "Windows Terminal executable 'wt.exe' was not found on PATH. "
+            "Install Windows Terminal from the Microsoft Store or winget "
+            "(Microsoft.WindowsTerminal)."
+        )
+
+    split_cfg: SplitPaneConfig | None = None
+    if split_pane is not None:
+        split_cfg = (
+            split_pane if isinstance(split_pane, SplitPaneConfig) else SplitPaneConfig(**split_pane)
+        )
+
+    primary_cmds = _normalize_commands(commands)
+    prepend = _format_env_prepend_arg(env_prepend_path)
+    if prepend and not is_powershell_profile(profile):
+        primary_cmds = [_non_ps_path_prepend_command(profile, prepend), *primary_cmds]
+
+    session_id = f"winshot_sess_{uuid.uuid4().hex[:10]}"
+    start_time = time.monotonic()
+    overall_deadline = start_time + max(2.0, timeout_seconds)
+    warnings: list[str] = []
+
+    before_hwnds = get_wt_windows(be)
+    before_shells = snapshot_shell_pids(be)
+
+    launch_args = build_wt_launch_args(
+        session_id,
+        profile=profile,
+        workdir=workdir,
+        cols=cols,
+        rows=rows,
+        pos=pos,
+        env_prepend_path=prepend,
+        wt_executable=wt_path,
+    )
+    popen_fn(launch_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    hwnd = wait_for_new_wt_window(
+        before_hwnds,
+        timeout_seconds=min(15.0, max(3.0, overall_deadline - time.monotonic())),
+        settle_ms=settle_ms,
+        backend=be,
+    )
+    primary_shells = _find_new_terminal_shell_pids(before_shells, be)
+
+    try:
+        frame, settled, split_shells, active_pane = _setup_split_and_run_initial(
+            window_id=session_id,
+            hwnd=hwnd,
+            profile=profile,
+            workdir=workdir,
+            primary_cmds=primary_cmds,
+            split_cfg=split_cfg,
+            primary_shells=primary_shells,
+            overall_deadline=overall_deadline,
+            settle_ms=settle_ms,
+            wt_path=wt_path,
+            backend=be,
+            run_fn=run_fn,
+            ignore_active_processes=(wait_mode == "visual"),
+            focus_primary_if_idle=True,
+        )
+    except Exception:
+        close_terminal_window(hwnd, be)
+        raise
+
+    if not settled:
+        warnings.append(
+            f"Terminal output did not fully stabilize before {timeout_seconds:.1f}s timeout."
+        )
+
+    now = time.monotonic()
+    tracked_shells = primary_shells | split_shells
+    session = TerminalSession(
+        session_id=session_id,
+        hwnd=hwnd,
+        profile=profile,
+        workdir=workdir,
+        has_split_pane=split_cfg is not None,
+        split_direction=split_cfg.direction if split_cfg else None,
+        split_profile=(split_cfg.profile or profile) if split_cfg else None,
+        active_pane=active_pane,
+        primary_shell_pids=primary_shells,
+        split_shell_pids=split_shells,
+        tracked_shell_pids=tracked_shells,
+        created_at=now,
+        last_used_at=now,
+        idle_ttl_seconds=max(10.0, idle_ttl_seconds),
+        wt_executable=wt_path,
+    )
+    with _SESSION_LOCK:
+        _SESSIONS[session_id] = session
+
+    cap_result = (
+        _finalize_frame_capture(
+            frame,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+            extra_warnings=warnings,
+        )
+        if capture
+        else None
+    )
+    active_procs = has_active_descendant_processes(tracked_shells, be)
+    return TerminalSessionOpenResult(
+        session=session,
+        settled=settled,
+        active_processes=active_procs,
+        elapsed_seconds=time.monotonic() - start_time,
+        capture=cap_result,
+        warnings=warnings,
+    )
+
+
+def send_terminal_input(
+    session_id: str,
+    *,
+    text: str | None = None,
+    keys: Sequence[str] | None = None,
+    press_enter: bool = True,
+    pane: Literal["primary", "split"] | None = None,
+    wait_mode: Literal["visual", "idle", "none"] = "visual",
+    timeout_seconds: float = 15.0,
+    settle_ms: int = 400,
+    capture: bool = True,
+    output_path: str | None = None,
+    format: str = "png",
+    include_base64: bool = False,
+    backend: Win32Backend | None = None,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> TerminalSendResult:
+    """Send text and/or special keys to a winshot-managed Windows Terminal session."""
+    if text is None and not keys and pane is None:
+        raise ValueError("Provide at least one of 'text', 'keys', or 'pane'.")
+
+    be = backend or get_default_backend()
+    be.ensure_dpi_aware()
+    session = _get_active_session(session_id, be)
+
+    start_time = time.monotonic()
+    warnings: list[str] = []
+
+    target_pane: Literal["primary", "split"] = pane or session.active_pane
+    if target_pane == "split" and not session.has_split_pane:
+        raise TerminalError(f"Terminal session {session_id!r} does not have a split pane.")
+
+    if pane is not None and pane != session.active_pane:
+        _focus_terminal_pane(
+            session.session_id,
+            pane,
+            split_direction=session.split_direction,
+            wt_executable=session.wt_executable,
+            run_fn=run_fn,
+        )
+        session.active_pane = pane
+
+    baseline_frame = _try_capture_frame(session.hwnd, be) if wait_mode != "none" else None
+    baseline_img = baseline_frame[0] if baseline_frame else None
+
+    target_hwnd = find_input_site(session.hwnd, be)
+    if text is not None:
+        send_text_to_hwnd(target_hwnd, text, be, press_enter=press_enter)
+    if keys:
+        send_keys_to_hwnd(target_hwnd, keys, be)
+
+    settled = True
+    frame = baseline_frame
+    if wait_mode != "none":
+        time.sleep(0.12)
+        pane_pids = (
+            session.split_shell_pids
+            if (target_pane == "split" and session.split_shell_pids)
+            else session.primary_shell_pids or session.tracked_shell_pids
+        )
+        frame, settled = wait_until_settled(
+            session.hwnd,
+            tracked_shell_pids=pane_pids,
+            timeout_seconds=timeout_seconds,
+            settle_ms=settle_ms,
+            backend=be,
+            baseline_image=baseline_img,
+            require_change_first=False,
+            ignore_active_processes=(wait_mode == "visual"),
+        )
+        if not settled:
+            warnings.append(
+                f"Terminal output did not fully stabilize before {timeout_seconds:.1f}s timeout; "
+                "captured latest rendered frame."
+            )
+    elif capture:
+        time.sleep(0.05)
+        frame = capture_window_image(
+            session.hwnd, crop_shadow=True, restore_minimized=False, backend=be
+        )
+
+    session.last_used_at = time.monotonic()
+
+    cap_result: CaptureResult | None = None
+    if capture:
+        if frame is None:
+            frame = capture_window_image(
+                session.hwnd, crop_shadow=True, restore_minimized=False, backend=be
+            )
+        cap_result = _finalize_frame_capture(
+            frame,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+            extra_warnings=warnings,
+        )
+
+    active_procs = has_active_descendant_processes(session.tracked_shell_pids, be)
+    return TerminalSendResult(
+        session=session,
+        pane=target_pane,
+        wait_mode=wait_mode,
+        settled=settled,
+        active_processes=active_procs,
+        elapsed_seconds=time.monotonic() - start_time,
+        capture=cap_result,
+        warnings=warnings,
+    )
+
+
+def capture_terminal_session(
+    session_id: str,
+    *,
+    output_path: str | None = None,
+    format: str = "png",
+    include_base64: bool = False,
+    settle_ms: int = 0,
+    timeout_seconds: float = 10.0,
+    backend: Win32Backend | None = None,
+) -> TerminalCaptureResult:
+    """Capture a screenshot of an active winshot-managed Windows Terminal session."""
+    be = backend or get_default_backend()
+    be.ensure_dpi_aware()
+    session = _get_active_session(session_id, be)
+
+    start_time = time.monotonic()
+    warnings: list[str] = []
+
+    if settle_ms > 0:
+        frame, settled = wait_until_settled(
+            session.hwnd,
+            tracked_shell_pids=session.tracked_shell_pids,
+            timeout_seconds=timeout_seconds,
+            settle_ms=settle_ms,
+            backend=be,
+            ignore_active_processes=True,
+        )
+        if not settled:
+            warnings.append(
+                f"Terminal output did not fully stabilize before {timeout_seconds:.1f}s timeout; "
+                "captured latest rendered frame."
+            )
+    else:
+        frame = capture_window_image(
+            session.hwnd, crop_shadow=True, restore_minimized=False, backend=be
+        )
+        settled = True
+
+    session.last_used_at = time.monotonic()
+    cap_result = _finalize_frame_capture(
+        frame,
+        output_path=output_path,
+        format=format,
+        include_base64=include_base64,
+        extra_warnings=warnings,
+    )
+    active_procs = has_active_descendant_processes(session.tracked_shell_pids, be)
+    return TerminalCaptureResult(
+        session=session,
+        capture=cap_result,
+        settled=settled,
+        active_processes=active_procs,
+        elapsed_seconds=time.monotonic() - start_time,
+        warnings=warnings,
+    )
+
+
+def close_terminal_session(
+    session_id: str,
+    *,
+    capture_final: bool = False,
+    output_path: str | None = None,
+    format: str = "png",
+    include_base64: bool = False,
+    backend: Win32Backend | None = None,
+) -> TerminalCloseResult:
+    """Close a winshot-managed Windows Terminal session cleanly."""
+    be = backend or get_default_backend()
+    be.ensure_dpi_aware()
+
+    with _SESSION_LOCK:
+        session = _SESSIONS.pop(session_id, None)
+    if session is None:
+        _reap_expired_sessions(be)
+        raise TerminalError(f"Unknown or already closed terminal session_id {session_id!r}.")
+
+    warnings: list[str] = []
+    cap_result: CaptureResult | None = None
+    if capture_final and be.is_window(session.hwnd):
+        frame = capture_window_image(
+            session.hwnd, crop_shadow=True, restore_minimized=False, backend=be
+        )
+        cap_result = _finalize_frame_capture(
+            frame,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+        )
+
+    closed = close_terminal_window(session.hwnd, be)
+    if not closed:
+        warnings.append(
+            f"Spawned Windows Terminal HWND {session.hwnd} did not close cleanly within timeout."
+        )
+
+    return TerminalCloseResult(
+        session_id=session_id,
+        hwnd=session.hwnd,
+        closed=closed,
+        capture=cap_result,
+        warnings=warnings,
+    )
 
 
 def run_in_terminal_and_capture(
@@ -610,6 +1456,7 @@ def run_in_terminal_and_capture(
     pos: str | None = None,
     format: str = "png",
     include_base64: bool = False,
+    wait_mode: Literal["idle", "visual"] = "idle",
     *,
     backend: Win32Backend | None = None,
     popen_fn: Callable[..., Any] = subprocess.Popen,
@@ -664,64 +1511,25 @@ def run_in_terminal_and_capture(
         settle_ms=settle_ms,
         backend=be,
     )
-    tracked_shells = _find_new_terminal_shell_pids(before_shells, be)
+    primary_shells = _find_new_terminal_shell_pids(before_shells, be)
 
     try:
-        frame, settled = _run_commands_in_active_pane(
-            hwnd,
-            primary_cmds,
-            tracked_shells,
-            timeout_seconds=max(1.0, overall_deadline - time.monotonic()),
+        frame, settled, _split_shells, _active_pane = _setup_split_and_run_initial(
+            window_id=window_id,
+            hwnd=hwnd,
+            profile=profile,
+            workdir=workdir,
+            primary_cmds=primary_cmds,
+            split_cfg=split_cfg,
+            primary_shells=primary_shells,
+            overall_deadline=overall_deadline,
             settle_ms=settle_ms,
+            wt_path=wt_path,
             backend=be,
+            run_fn=run_fn,
+            ignore_active_processes=(wait_mode == "visual"),
+            focus_primary_if_idle=False,
         )
-
-        if split_cfg is not None:
-            pre_split_shells = snapshot_shell_pids(be)
-            pre_split_img = frame[0]
-            split_args = build_wt_split_args(
-                window_id,
-                split_cfg,
-                default_profile=profile,
-                default_workdir=workdir,
-                wt_executable=wt_path,
-            )
-            run_fn(
-                split_args,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            pane2_shells = _wait_for_new_pane_ready(
-                hwnd,
-                pre_split_shells,
-                pre_split_img,
-                timeout_seconds=min(15.0, max(2.0, overall_deadline - time.monotonic())),
-                settle_ms=settle_ms,
-                backend=be,
-            )
-            tracked_shells |= pane2_shells
-
-            pane2_cmds = _normalize_commands(split_cfg.commands)
-            if pane2_cmds:
-                frame, pane2_settled = _run_commands_in_active_pane(
-                    hwnd,
-                    pane2_cmds,
-                    tracked_shells,
-                    timeout_seconds=max(1.0, overall_deadline - time.monotonic()),
-                    settle_ms=settle_ms,
-                    backend=be,
-                )
-                settled = settled and pane2_settled
-            else:
-                frame, pane2_settled = wait_until_settled(
-                    hwnd,
-                    tracked_shell_pids=tracked_shells,
-                    timeout_seconds=max(1.0, overall_deadline - time.monotonic()),
-                    settle_ms=settle_ms,
-                    backend=be,
-                )
-                settled = settled and pane2_settled
 
         if not settled:
             warnings.append(
@@ -729,23 +1537,12 @@ def run_in_terminal_and_capture(
                 "captured latest rendered frame."
             )
 
-        img, info, cap_warnings, uncropped_size, crop_box = frame
-        resolved_path = resolve_output_path(output_path, format, prefix="winshot_wt")
-        fmt_upper = "JPEG" if format.lower() in ("jpg", "jpeg") else format.upper()
-        img.save(resolved_path, format=fmt_upper)
-        b64 = encode_image_base64(img, format) if include_base64 else None
-
-        capture_result = CaptureResult(
-            output_path=str(resolved_path.resolve()),
-            format="jpeg" if format.lower() == "jpg" else format.lower(),
-            width=img.width,
-            height=img.height,
-            uncropped_size=uncropped_size,
-            crop_box=crop_box,
-            cropped_shadow=crop_box is not None,
-            window=info,
-            warnings=[*cap_warnings, *warnings],
-            base64_data=b64,
+        capture_result = _finalize_frame_capture(
+            frame,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+            extra_warnings=warnings,
         )
     finally:
         closed = close_terminal_window(hwnd, be)

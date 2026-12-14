@@ -13,7 +13,15 @@ from PIL import Image
 
 from winshot._win32 import get_default_backend
 from winshot.capture import capture_window, is_blank_image, list_windows
-from winshot.terminal import get_wt_windows, run_in_terminal_and_capture
+from winshot.terminal import (
+    SplitPaneConfig,
+    capture_terminal_session,
+    close_terminal_session,
+    get_wt_windows,
+    open_terminal_session,
+    run_in_terminal_and_capture,
+    send_terminal_input,
+)
 
 
 def _current_desktop_name() -> str:
@@ -101,5 +109,65 @@ def test_live_windows_terminal_capture_and_cleanup(tmp_path: Path) -> None:
         assert not is_blank_image(img)
 
     # Confirm our spawned window closed and no extra WT windows leaked.
+    after_wt = get_wt_windows(backend)
+    assert after_wt == before_wt
+
+
+@pytest.mark.integration
+def test_live_terminal_session_split_and_interactive_send(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Integration test requires Windows.")
+    if shutil.which("wt.exe") is None:
+        pytest.skip("Windows Terminal (wt.exe) is not installed on PATH.")
+
+    desktop = _current_desktop_name()
+    if desktop and desktop.lower() != "default":
+        pytest.skip(
+            f"Runner is on isolated Windows desktop {desktop!r}; MSIX wt.exe spawns on 'Default'."
+        )
+
+    backend = get_default_backend()
+    before_wt = get_wt_windows(backend)
+
+    opened = open_terminal_session(
+        profile="Windows PowerShell",
+        cols=110,
+        rows=28,
+        split_pane=SplitPaneConfig(direction="vertical", ratio=0.5),
+        timeout_seconds=25.0,
+        settle_ms=350,
+    )
+    sid = opened.session.session_id
+    try:
+        send_primary = send_terminal_input(
+            sid,
+            text="Write-Output 'primary-pane-ok'",
+            pane="primary",
+            wait_mode="idle",
+            capture=False,
+        )
+        assert send_primary.pane == "primary"
+
+        out_png = tmp_path / "session_split.png"
+        send_split = send_terminal_input(
+            sid,
+            text="Write-Output 'split-pane-ok'",
+            pane="split",
+            wait_mode="idle",
+            output_path=str(out_png),
+        )
+        assert send_split.pane == "split"
+        assert out_png.exists()
+
+        cap_png = tmp_path / "session_cap.png"
+        cap = capture_terminal_session(sid, output_path=str(cap_png))
+        assert cap_png.exists()
+        assert cap.capture.width >= 400
+        with Image.open(cap_png) as img:
+            assert not is_blank_image(img)
+    finally:
+        closed = close_terminal_session(sid)
+        assert closed.closed is True
+
     after_wt = get_wt_windows(backend)
     assert after_wt == before_wt

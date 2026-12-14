@@ -1,4 +1,4 @@
-"""stdio MCP Server (`winshot-mcp`) exposing Windows 11 offscreen window & terminal capture."""
+"""stdio MCP Server (`winshot-mcp`) for AI terminal lab automation and offscreen capture."""
 
 from __future__ import annotations
 
@@ -15,18 +15,23 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import __version__
 from .capture import capture_window as _capture_window
 from .capture import list_windows as _list_windows
-from .terminal import SplitPaneConfig
+from .terminal import DEFAULT_SESSION_TTL_SECONDS, SplitPaneConfig
+from .terminal import capture_terminal_session as _capture_terminal_session
+from .terminal import close_terminal_session as _close_terminal_session
+from .terminal import open_terminal_session as _open_terminal_session
 from .terminal import run_in_terminal_and_capture as _run_in_terminal_and_capture
+from .terminal import send_terminal_input as _send_terminal_input
 
 mcp = MCPServer(
     "winshot_mcp",
     instructions=(
-        "Windows 11 offscreen window and Windows Terminal screenshot MCP server. "
-        "Use list_windows to discover desktop HWNDs and DWM extended bounds, "
-        "capture_window to capture any Win32/WinUI window offscreen without foreground focus, "
-        "and run_in_terminal_and_capture to run commands interactively in an isolated "
-        "Windows Terminal window (with optional split-pane), wait deterministically for "
-        "completion, capture a shadow-cropped screenshot, and close only the spawned window."
+        "AI Terminal Lab & Assignment Automation MCP server for Windows 11. "
+        "Use terminal_open / terminal_send / terminal_capture / terminal_close for stateful "
+        "multi-step labs, interactive REPLs, and live client-server split-pane demos "
+        "(use wait_mode='visual' when a background server remains running). "
+        "Use run_in_terminal_and_capture for one-shot isolated terminal verification and "
+        "report-ready screenshots. Use list_windows and capture_window to inspect and "
+        "capture any desktop or GUI lab app offscreen without stealing focus."
     ),
 )
 
@@ -69,16 +74,28 @@ def _raise_tool_error(exc: Exception) -> None:
 
 def _build_image_tool_result(
     payload: dict[str, Any],
-    output_path: str,
+    output_path: str | None,
     *,
     include_image: bool,
 ) -> CallToolResult:
     content: list[TextContent | ImageContent] = [
         TextContent(type="text", text=json.dumps(payload, indent=2))
     ]
-    if include_image:
+    if include_image and output_path is not None:
         content.append(Image(path=output_path).to_image_content())
     return CallToolResult(content=content, structured_content=payload)
+
+
+def _split_cfg_from_schema(split_pane: Optional[SplitPaneSchema]) -> Optional[SplitPaneConfig]:
+    if split_pane is None:
+        return None
+    return SplitPaneConfig(
+        direction=split_pane.direction,
+        profile=split_pane.profile,
+        commands=split_pane.commands,
+        ratio=split_pane.ratio,
+        workdir=split_pane.workdir,
+    )
 
 
 @mcp.tool(
@@ -338,20 +355,19 @@ async def run_in_terminal_and_capture(
         bool,
         Field(description="Include base64-encoded image bytes in the JSON payload."),
     ] = False,
+    wait_mode: Annotated[
+        Literal["idle", "visual"],
+        Field(
+            description=(
+                "Completion wait mode: 'idle' waits for child processes to exit and frame "
+                "stability (default); 'visual' waits for visual frame stability without "
+                "waiting for long-running child processes to exit."
+            )
+        ),
+    ] = "idle",
 ) -> CallToolResult:
     """Spawn an isolated Windows Terminal, run commands via WM_CHAR, capture PNG, and close."""
     try:
-        split_cfg = (
-            SplitPaneConfig(
-                direction=split_pane.direction,
-                profile=split_pane.profile,
-                commands=split_pane.commands,
-                ratio=split_pane.ratio,
-                workdir=split_pane.workdir,
-            )
-            if split_pane is not None
-            else None
-        )
         result = await asyncio.to_thread(
             _run_in_terminal_and_capture,
             commands=commands,
@@ -359,7 +375,7 @@ async def run_in_terminal_and_capture(
             workdir=workdir,
             cols=cols,
             rows=rows,
-            split_pane=split_cfg,
+            split_pane=_split_cfg_from_schema(split_pane),
             env_prepend_path=env_prepend_path,
             timeout_seconds=timeout_seconds,
             settle_ms=settle_ms,
@@ -367,6 +383,7 @@ async def run_in_terminal_and_capture(
             pos=pos,
             format=format,
             include_base64=include_base64,
+            wait_mode=wait_mode,
         )
         payload = result.to_dict(include_base64=include_base64)
         return _build_image_tool_result(
@@ -378,11 +395,382 @@ async def run_in_terminal_and_capture(
         _raise_tool_error(exc)
 
 
+@mcp.tool(
+    name="terminal_open",
+    title="Open Isolated Windows Terminal Session",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+)
+async def terminal_open(
+    profile: Annotated[
+        str,
+        Field(
+            description=(
+                "Windows Terminal profile name (e.g. 'Windows PowerShell', "
+                "'PowerShell', 'Ubuntu', 'Command Prompt')."
+            )
+        ),
+    ] = "Windows PowerShell",
+    workdir: Annotated[
+        Optional[str],
+        Field(description="Starting working directory passed via wt.exe -d."),
+    ] = None,
+    cols: Annotated[
+        int,
+        Field(description="Terminal column width (20-400).", ge=20, le=400),
+    ] = 120,
+    rows: Annotated[
+        int,
+        Field(description="Terminal row height (5-150).", ge=5, le=150),
+    ] = 30,
+    split_pane: Annotated[
+        Optional[SplitPaneSchema],
+        Field(
+            description=(
+                "Optional split-pane configuration created immediately on open "
+                "(e.g. horizontal/vertical server + client panes)."
+            )
+        ),
+    ] = None,
+    env_prepend_path: Annotated[
+        Optional[Union[str, list[str]]],
+        Field(
+            description=(
+                "Directory path (or list of paths) prepended to PATH safely without "
+                "wt.exe ';' parsing conflicts."
+            )
+        ),
+    ] = None,
+    commands: Annotated[
+        Union[str, list[str]],
+        Field(description="Optional initial command(s) to run in the primary pane on open."),
+    ] = (),
+    pos: Annotated[
+        Optional[str],
+        Field(description="Optional window x,y position passed to wt.exe --pos (e.g. '20,20')."),
+    ] = None,
+    timeout_seconds: Annotated[
+        float,
+        Field(
+            description="Maximum seconds to wait for window spawn and initial commands.",
+            ge=2.0,
+            le=300.0,
+        ),
+    ] = 30.0,
+    settle_ms: Annotated[
+        int,
+        Field(description="Milliseconds of visual frame stability.", ge=100, le=10000),
+    ] = 400,
+    idle_ttl_seconds: Annotated[
+        float,
+        Field(
+            description="Auto-close timeout in seconds if the session is left idle.",
+            ge=10.0,
+            le=3600.0,
+        ),
+    ] = DEFAULT_SESSION_TTL_SECONDS,
+    wait_mode: Annotated[
+        Literal["visual", "idle"],
+        Field(
+            description=(
+                "Wait mode for initial commands: 'visual' settles without waiting for "
+                "background processes to exit; 'idle' waits for child processes to exit."
+            )
+        ),
+    ] = "visual",
+    capture: Annotated[
+        bool,
+        Field(description="Capture an initial screenshot on open."),
+    ] = False,
+    output_path: Annotated[
+        Optional[str],
+        Field(description="Destination screenshot file path when capture is true."),
+    ] = None,
+    format: Annotated[
+        Literal["png", "jpeg", "webp", "bmp"],
+        Field(description="Output image format ('png', 'jpeg', 'webp', or 'bmp')."),
+    ] = "png",
+    include_image: Annotated[
+        bool,
+        Field(description="Attach the captured image when capture is true."),
+    ] = False,
+    include_base64: Annotated[
+        bool,
+        Field(description="Include base64-encoded image bytes when capture is true."),
+    ] = False,
+) -> CallToolResult:
+    """Spawn a persistent isolated Windows Terminal session scoped to winshot."""
+    try:
+        result = await asyncio.to_thread(
+            _open_terminal_session,
+            profile=profile,
+            workdir=workdir,
+            cols=cols,
+            rows=rows,
+            split_pane=_split_cfg_from_schema(split_pane),
+            env_prepend_path=env_prepend_path,
+            commands=commands,
+            pos=pos,
+            timeout_seconds=timeout_seconds,
+            settle_ms=settle_ms,
+            idle_ttl_seconds=idle_ttl_seconds,
+            wait_mode=wait_mode,
+            capture=capture,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+        )
+        payload = result.to_dict(include_base64=include_base64)
+        return _build_image_tool_result(
+            payload,
+            result.capture.output_path if result.capture is not None else None,
+            include_image=include_image and result.capture is not None,
+        )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    name="terminal_send",
+    title="Send Input to Isolated Terminal Session",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+)
+async def terminal_send(
+    session_id: Annotated[
+        str,
+        Field(description="Session ID returned by terminal_open."),
+    ],
+    text: Annotated[
+        Optional[str],
+        Field(description="Text or command(s) to type via WM_CHAR (supports multiline)."),
+    ] = None,
+    keys: Annotated[
+        Optional[list[str]],
+        Field(
+            description=(
+                "Optional sequence of special keys to send after text, e.g. "
+                "'enter', 'tab', 'esc', 'backspace', 'ctrl+c', 'ctrl+d', 'ctrl+z', "
+                "'ctrl+l', 'up', 'down', 'left', 'right', 'home', 'end', 'delete'."
+            )
+        ),
+    ] = None,
+    press_enter: Annotated[
+        bool,
+        Field(description="Press Enter after each line in 'text' (default true)."),
+    ] = True,
+    pane: Annotated[
+        Optional[Literal["primary", "split"]],
+        Field(
+            description="Optional target pane to focus before sending input ('primary' or 'split')."
+        ),
+    ] = None,
+    wait_mode: Annotated[
+        Literal["visual", "idle", "none"],
+        Field(
+            description=(
+                "Wait behavior after input: 'visual' waits for output frame stability "
+                "(works with active servers/REPLs); 'idle' waits for child processes to exit; "
+                "'none' returns without waiting."
+            )
+        ),
+    ] = "visual",
+    timeout_seconds: Annotated[
+        float,
+        Field(description="Maximum seconds to wait for output stabilization.", ge=0.5, le=300.0),
+    ] = 15.0,
+    settle_ms: Annotated[
+        int,
+        Field(description="Milliseconds of visual frame stability.", ge=100, le=10000),
+    ] = 400,
+    capture: Annotated[
+        bool,
+        Field(description="Capture a screenshot after sending input (default true)."),
+    ] = True,
+    output_path: Annotated[
+        Optional[str],
+        Field(description="Destination screenshot file path when capture is true."),
+    ] = None,
+    format: Annotated[
+        Literal["png", "jpeg", "webp", "bmp"],
+        Field(description="Output image format ('png', 'jpeg', 'webp', or 'bmp')."),
+    ] = "png",
+    include_image: Annotated[
+        bool,
+        Field(description="Attach the captured image as an MCP ImageContent block."),
+    ] = False,
+    include_base64: Annotated[
+        bool,
+        Field(description="Include base64-encoded image bytes in the JSON payload."),
+    ] = False,
+) -> CallToolResult:
+    """Send text and/or control keys to an active winshot-managed terminal session."""
+    try:
+        result = await asyncio.to_thread(
+            _send_terminal_input,
+            session_id,
+            text=text,
+            keys=keys,
+            press_enter=press_enter,
+            pane=pane,
+            wait_mode=wait_mode,
+            timeout_seconds=timeout_seconds,
+            settle_ms=settle_ms,
+            capture=capture,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+        )
+        payload = result.to_dict(include_base64=include_base64)
+        return _build_image_tool_result(
+            payload,
+            result.capture.output_path if result.capture is not None else None,
+            include_image=include_image and result.capture is not None,
+        )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    name="terminal_capture",
+    title="Capture Isolated Terminal Session",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+async def terminal_capture(
+    session_id: Annotated[
+        str,
+        Field(description="Session ID returned by terminal_open."),
+    ],
+    output_path: Annotated[
+        Optional[str],
+        Field(description="Destination screenshot file path."),
+    ] = None,
+    format: Annotated[
+        Literal["png", "jpeg", "webp", "bmp"],
+        Field(description="Output image format ('png', 'jpeg', 'webp', or 'bmp')."),
+    ] = "png",
+    include_image: Annotated[
+        bool,
+        Field(description="Attach the captured image as an MCP ImageContent block."),
+    ] = False,
+    include_base64: Annotated[
+        bool,
+        Field(description="Include base64-encoded image bytes in the JSON payload."),
+    ] = False,
+    settle_ms: Annotated[
+        int,
+        Field(
+            description=(
+                "Optional milliseconds to wait for visual frame stability before capture "
+                "(0 = immediate)."
+            ),
+            ge=0,
+            le=10000,
+        ),
+    ] = 0,
+    timeout_seconds: Annotated[
+        float,
+        Field(description="Maximum seconds to wait when settle_ms > 0.", ge=0.5, le=120.0),
+    ] = 10.0,
+) -> CallToolResult:
+    """Capture the current offscreen frame of a winshot-managed Windows Terminal session."""
+    try:
+        result = await asyncio.to_thread(
+            _capture_terminal_session,
+            session_id,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+            settle_ms=settle_ms,
+            timeout_seconds=timeout_seconds,
+        )
+        payload = result.to_dict(include_base64=include_base64)
+        return _build_image_tool_result(
+            payload,
+            result.capture.output_path,
+            include_image=include_image,
+        )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    name="terminal_close",
+    title="Close Isolated Terminal Session",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+async def terminal_close(
+    session_id: Annotated[
+        str,
+        Field(description="Session ID returned by terminal_open."),
+    ],
+    capture_final: Annotated[
+        bool,
+        Field(description="Capture one final screenshot right before closing the window."),
+    ] = False,
+    output_path: Annotated[
+        Optional[str],
+        Field(description="Destination screenshot file path when capture_final is true."),
+    ] = None,
+    format: Annotated[
+        Literal["png", "jpeg", "webp", "bmp"],
+        Field(description="Output image format ('png', 'jpeg', 'webp', or 'bmp')."),
+    ] = "png",
+    include_image: Annotated[
+        bool,
+        Field(description="Attach the final captured image when capture_final is true."),
+    ] = False,
+    include_base64: Annotated[
+        bool,
+        Field(description="Include base64-encoded image bytes when capture_final is true."),
+    ] = False,
+) -> CallToolResult:
+    """Close an isolated winshot-managed Windows Terminal session cleanly."""
+    try:
+        result = await asyncio.to_thread(
+            _close_terminal_session,
+            session_id,
+            capture_final=capture_final,
+            output_path=output_path,
+            format=format,
+            include_base64=include_base64,
+        )
+        payload = result.to_dict(include_base64=include_base64)
+        return _build_image_tool_result(
+            payload,
+            result.capture.output_path if result.capture is not None else None,
+            include_image=include_image and result.capture is not None,
+        )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Run the winshot-mcp stdio MCP server."""
     parser = argparse.ArgumentParser(
         prog="winshot-mcp",
-        description="Windows 11 offscreen window & Windows Terminal screenshot MCP server (stdio).",
+        description=(
+            "AI-ready Windows 11 isolated terminal automation & offscreen lab screenshot "
+            "MCP server (stdio)."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.parse_args(argv)

@@ -13,7 +13,14 @@ from PIL import Image
 from winshot import cli, server
 from winshot._win32 import Rect
 from winshot.capture import CaptureResult, WindowInfo
-from winshot.terminal import TerminalRunResult
+from winshot.terminal import (
+    TerminalCaptureResult,
+    TerminalCloseResult,
+    TerminalRunResult,
+    TerminalSendResult,
+    TerminalSession,
+    TerminalSessionOpenResult,
+)
 
 
 def _sample_window() -> WindowInfo:
@@ -38,6 +45,10 @@ def test_mcp_server_registers_expected_tools_and_schemas() -> None:
         "list_windows",
         "capture_window",
         "run_in_terminal_and_capture",
+        "terminal_open",
+        "terminal_send",
+        "terminal_capture",
+        "terminal_close",
     }
 
     lw_props = by_name["list_windows"].input_schema["properties"]
@@ -60,7 +71,30 @@ def test_mcp_server_registers_expected_tools_and_schemas() -> None:
         "timeout_seconds",
         "settle_ms",
         "output_path",
+        "wait_mode",
     } <= set(rt_props)
+
+    to_props = by_name["terminal_open"].input_schema["properties"]
+    assert {"profile", "split_pane", "commands", "idle_ttl_seconds", "wait_mode", "capture"} <= set(
+        to_props
+    )
+
+    ts_props = by_name["terminal_send"].input_schema["properties"]
+    assert {
+        "session_id",
+        "text",
+        "keys",
+        "press_enter",
+        "pane",
+        "wait_mode",
+        "capture",
+    } <= set(ts_props)
+
+    tc_props = by_name["terminal_capture"].input_schema["properties"]
+    assert {"session_id", "output_path", "settle_ms", "include_image"} <= set(tc_props)
+
+    tx_props = by_name["terminal_close"].input_schema["properties"]
+    assert {"session_id", "capture_final", "include_image"} <= set(tx_props)
 
 
 def test_mcp_capture_window_with_include_image(monkeypatch: Any, tmp_path: Path) -> None:
@@ -131,6 +165,120 @@ def test_mcp_list_windows_and_run_in_terminal(monkeypatch: Any, tmp_path: Path) 
     )
     assert rt_res.structured_content is not None
     assert rt_res.structured_content["terminal"]["split_pane_used"] is True
+
+
+def test_mcp_terminal_session_tools(monkeypatch: Any, tmp_path: Path) -> None:
+    png_path = tmp_path / "sess.png"
+    Image.new("RGB", (80, 50), (15, 25, 35)).save(png_path, format="PNG")
+    cap = CaptureResult(
+        output_path=str(png_path),
+        format="png",
+        width=80,
+        height=50,
+        uncropped_size=(80, 50),
+        crop_box=None,
+        cropped_shadow=False,
+        window=_sample_window(),
+    )
+    session = TerminalSession(
+        session_id="winshot_sess_1234",
+        hwnd=12345,
+        profile="Windows PowerShell",
+        workdir=None,
+        has_split_pane=True,
+        split_direction="vertical",
+        split_profile="Ubuntu",
+        active_pane="primary",
+        primary_shell_pids={21},
+        split_shell_pids={22},
+        tracked_shell_pids={21, 22},
+        created_at=1.0,
+        last_used_at=2.0,
+        idle_ttl_seconds=600.0,
+        wt_executable="wt.exe",
+    )
+
+    monkeypatch.setattr(
+        server,
+        "_open_terminal_session",
+        lambda **_kwargs: TerminalSessionOpenResult(
+            session=session,
+            settled=True,
+            active_processes=False,
+            elapsed_seconds=0.8,
+            capture=cap,
+        ),
+    )
+    open_res = asyncio.run(
+        server.terminal_open(
+            capture=True,
+            include_image=True,
+            split_pane=server.SplitPaneSchema(direction="vertical"),
+        )
+    )
+    assert open_res.structured_content is not None
+    assert open_res.structured_content["session"]["session_id"] == "winshot_sess_1234"
+    assert len(open_res.content) == 2
+
+    monkeypatch.setattr(
+        server,
+        "_send_terminal_input",
+        lambda _sid, **_kwargs: TerminalSendResult(
+            session=session,
+            pane="split",
+            wait_mode="visual",
+            settled=True,
+            active_processes=True,
+            elapsed_seconds=0.5,
+            capture=cap,
+        ),
+    )
+    send_res = asyncio.run(
+        server.terminal_send(
+            session_id="winshot_sess_1234",
+            text="hello",
+            keys=["ctrl+c"],
+            pane="split",
+            include_image=True,
+        )
+    )
+    assert send_res.structured_content is not None
+    assert send_res.structured_content["pane"] == "split"
+    assert send_res.structured_content["session"]["active_processes"] is True
+    assert len(send_res.content) == 2
+
+    monkeypatch.setattr(
+        server,
+        "_capture_terminal_session",
+        lambda _sid, **_kwargs: TerminalCaptureResult(
+            session=session,
+            capture=cap,
+            settled=True,
+            active_processes=False,
+            elapsed_seconds=0.1,
+        ),
+    )
+    cap_res = asyncio.run(
+        server.terminal_capture(session_id="winshot_sess_1234", include_image=True)
+    )
+    assert cap_res.structured_content is not None
+    assert cap_res.structured_content["width"] == 80
+    assert len(cap_res.content) == 2
+
+    monkeypatch.setattr(
+        server,
+        "_close_terminal_session",
+        lambda _sid, **_kwargs: TerminalCloseResult(
+            session_id="winshot_sess_1234",
+            hwnd=12345,
+            closed=True,
+            capture=None,
+        ),
+    )
+    close_res = asyncio.run(server.terminal_close(session_id="winshot_sess_1234"))
+    assert close_res.structured_content is not None
+    assert close_res.structured_content["closed"] is True
+    assert len(close_res.content) == 1
 
 
 def test_cli_list_capture_run_json(
